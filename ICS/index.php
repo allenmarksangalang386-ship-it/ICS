@@ -1,4 +1,6 @@
 <?php
+date_default_timezone_set('Asia/Manila');
+
 /* 
 ==========================================================================
  SYSTEM SPECIFICATION & ARCHITECTURE (BLACK & RED THEME)
@@ -12,21 +14,398 @@
 */
 
 // --- SECTION 1: DATABASE CONNECTION & CONFIGURATION ---
-$host = 'localhost';
-$db   = 'org_attendance';
-$user = 'root';
-$pass = '';
+$configFile = __DIR__ . '/config.php';
+$requestHost = strtolower(explode(':', $_SERVER['HTTP_HOST'] ?? '')[0]);
+
+if (is_file($configFile)) {
+    $dbConfig = require $configFile;
+} elseif (in_array($requestHost, ['localhost', '127.0.0.1'], true)) {
+    $dbConfig = [
+        'host' => 'localhost',
+        'database' => 'org_attendance',
+        'username' => 'root',
+        'password' => '',
+    ];
+} else {
+    error_log('Database configuration is missing.');
+    http_response_code(500);
+    exit('Application configuration is missing. Add config.php using config.example.php.');
+}
+
+if (
+    !is_array($dbConfig)
+    || empty($dbConfig['host'])
+    || empty($dbConfig['database'])
+    || empty($dbConfig['username'])
+    || !array_key_exists('password', $dbConfig)
+) {
+    error_log('Database configuration is incomplete.');
+    http_response_code(500);
+    exit('Application configuration is incomplete. Check config.php.');
+}
 
 try {
-    $pdo = new PDO("mysql:host=$host;dbname=$db;charset=utf8mb4", $user, $pass, [
-        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC
-    ]);
+    $pdo = new PDO(
+        "mysql:host={$dbConfig['host']};dbname={$dbConfig['database']};charset=utf8mb4",
+        $dbConfig['username'],
+        $dbConfig['password'],
+        [
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+            PDO::MYSQL_ATTR_INIT_COMMAND => "SET time_zone = '+08:00'"
+        ]
+    );
 } catch (PDOException $e) {
-    die("Database Connection Error: " . $e->getMessage());
+    error_log('Database connection failed: ' . $e->getMessage());
+    http_response_code(500);
+    exit('Database connection failed. Check the hosting database settings.');
 }
 
 session_start();
+header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+header('Pragma: no-cache');
+
+$onepass_config = [];
+$onepass_config_file = __DIR__ . '/onepass-config.php';
+if (is_file($onepass_config_file)) {
+    $loaded_onepass_config = require $onepass_config_file;
+    if (!is_array($loaded_onepass_config)) {
+        error_log('OnePass configuration must return an array.');
+        http_response_code(500);
+        exit('OnePass configuration is invalid.');
+    }
+    $onepass_config = $loaded_onepass_config;
+}
+$onepass_client_id = $onepass_config['client_id'] ?? '';
+$onepass_client_secret = $onepass_config['client_secret'] ?? '';
+$onepass_redirect_uri = $onepass_config['redirect_uri'] ?? '';
+$onepass_redirect_parts = is_string($onepass_redirect_uri) ? parse_url($onepass_redirect_uri) : false;
+$onepass_configured = is_string($onepass_client_id)
+    && $onepass_client_id !== ''
+    && is_string($onepass_client_secret)
+    && $onepass_client_secret !== ''
+    && is_array($onepass_redirect_parts)
+    && ($onepass_redirect_parts['scheme'] ?? '') === 'https'
+    && isset($onepass_redirect_parts['host']);
+
+function onepass_registration_url(?int $event_id): string {
+    $url = 'index.php?action=register_event';
+    if ($event_id !== null && $event_id > 0) {
+        $url .= '&event_id=' . rawurlencode((string)$event_id);
+    }
+    return $url;
+}
+
+function onepass_request_json(string $url, ?string $post_body = null, array $headers = []): array {
+    if (!function_exists('curl_init')) {
+        throw new RuntimeException('The PHP cURL extension is not available.');
+    }
+
+    $request_headers = array_merge(['Accept: application/json'], $headers);
+    $curl = curl_init($url);
+    if ($curl === false) {
+        throw new RuntimeException('Could not initialize the OnePass request.');
+    }
+
+    $options = [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CONNECTTIMEOUT => 5,
+        CURLOPT_TIMEOUT => 15,
+        CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_SSL_VERIFYHOST => 2,
+        CURLOPT_HTTPHEADER => $request_headers,
+    ];
+    if ($post_body !== null) {
+        $options[CURLOPT_POST] = true;
+        $options[CURLOPT_POSTFIELDS] = $post_body;
+    }
+    if (!curl_setopt_array($curl, $options)) {
+        curl_close($curl);
+        throw new RuntimeException('Could not configure the OnePass request.');
+    }
+
+    $response = curl_exec($curl);
+    $http_status = (int)curl_getinfo($curl, CURLINFO_HTTP_CODE);
+    $curl_error = $response === false ? curl_error($curl) : '';
+    curl_close($curl);
+
+    if (!is_string($response)) {
+        error_log('OnePass request failed: ' . $curl_error);
+        throw new RuntimeException('The OnePass service could not be reached.');
+    }
+    if ($http_status < 200 || $http_status >= 300) {
+        error_log('OnePass request returned HTTP ' . $http_status . '.');
+        throw new RuntimeException('The OnePass service rejected the sign-in request.');
+    }
+
+    $decoded_response = json_decode($response, true);
+    if (json_last_error() !== JSON_ERROR_NONE || !is_array($decoded_response)) {
+        error_log('OnePass returned an invalid JSON response.');
+        throw new RuntimeException('The OnePass service returned an invalid response.');
+    }
+    return $decoded_response;
+}
+
+if (($_GET['action'] ?? '') === 'onepass_clear') {
+    unset($_SESSION['onepass_student_id'], $_SESSION['onepass_error']);
+    session_regenerate_id(true);
+    header('Location: ' . onepass_registration_url(null), true, 303);
+    exit();
+}
+
+if (($_GET['action'] ?? '') === 'onepass_login') {
+    $requested_event_id = filter_var($_GET['event_id'] ?? null, FILTER_VALIDATE_INT);
+    $onepass_event_id = is_int($requested_event_id) && $requested_event_id > 0 ? $requested_event_id : null;
+
+    if (!$onepass_configured) {
+        $_SESSION['onepass_error'] = 'OnePass sign-in is not configured yet. You can still enter your Member/Student ID.';
+        header('Location: ' . onepass_registration_url($onepass_event_id), true, 303);
+        exit();
+    }
+
+    session_regenerate_id(true);
+    $onepass_state = bin2hex(random_bytes(32));
+    $_SESSION['onepass_oauth_state'] = $onepass_state;
+    $_SESSION['onepass_event_id'] = $onepass_event_id;
+    $authorize_query = http_build_query([
+        'client_id' => $onepass_client_id,
+        'redirect_uri' => $onepass_redirect_uri,
+        'response_type' => 'code',
+        'scope' => 'openid profile email student_id',
+        'state' => $onepass_state,
+    ], '', '&', PHP_QUERY_RFC3986);
+    header('Location: https://onepass-gdbe.onrender.com/oauth/authorize?' . $authorize_query, true, 302);
+    exit();
+}
+
+if (($_GET['action'] ?? '') === 'onepass_callback') {
+    $expected_onepass_state = $_SESSION['onepass_oauth_state'] ?? '';
+    $callback_event_id = filter_var($_SESSION['onepass_event_id'] ?? null, FILTER_VALIDATE_INT);
+    $callback_event_id = is_int($callback_event_id) && $callback_event_id > 0 ? $callback_event_id : null;
+    $registration_url = onepass_registration_url($callback_event_id);
+    unset($_SESSION['onepass_oauth_state'], $_SESSION['onepass_event_id']);
+
+    $fail_onepass_login = static function (string $message) use ($registration_url): void {
+        $_SESSION['onepass_error'] = $message;
+        header('Location: ' . $registration_url, true, 303);
+        exit();
+    };
+
+    $returned_onepass_state = $_GET['state'] ?? null;
+    if (
+        !is_string($expected_onepass_state)
+        || $expected_onepass_state === ''
+        || !is_string($returned_onepass_state)
+        || !hash_equals($expected_onepass_state, $returned_onepass_state)
+    ) {
+        $fail_onepass_login('OnePass sign-in could not be verified. Please try again.');
+    }
+    if (isset($_GET['error'])) {
+        $fail_onepass_login('OnePass sign-in was canceled. You can try again or enter your Member/Student ID.');
+    }
+
+    $authorization_code = $_GET['code'] ?? null;
+    if (!is_string($authorization_code) || $authorization_code === '' || !$onepass_configured) {
+        $fail_onepass_login('OnePass sign-in could not be completed. Please try again.');
+    }
+
+    try {
+        $token_response = onepass_request_json(
+            'https://onepass-gdbe.onrender.com/oauth/token',
+            http_build_query([
+                'grant_type' => 'authorization_code',
+                'client_id' => $onepass_client_id,
+                'client_secret' => $onepass_client_secret,
+                'code' => $authorization_code,
+                'redirect_uri' => $onepass_redirect_uri,
+            ], '', '&', PHP_QUERY_RFC3986),
+            ['Content-Type: application/x-www-form-urlencoded']
+        );
+        $access_token = $token_response['access_token'] ?? null;
+        if (!is_string($access_token) || $access_token === '') {
+            throw new RuntimeException('The OnePass token response did not contain an access token.');
+        }
+
+        $user_info = onepass_request_json(
+            'https://onepass-gdbe.onrender.com/oauth/userinfo',
+            null,
+            ['Authorization: Bearer ' . $access_token]
+        );
+        $raw_student_id = $user_info['student_id'] ?? null;
+        if (!is_string($raw_student_id) && !is_int($raw_student_id)) {
+            throw new RuntimeException('OnePass did not return a student ID.');
+        }
+        $verified_student_id = trim((string)$raw_student_id);
+        if (
+            $verified_student_id === ''
+            || mb_strlen($verified_student_id, 'UTF-8') > 50
+            || preg_match('/[\x00-\x1F\x7F]/', $verified_student_id) === 1
+            || ($user_info['email_verified'] ?? false) !== true
+            || ($user_info['status'] ?? '') !== 'active'
+        ) {
+            throw new RuntimeException('OnePass returned an unverified or inactive member.');
+        }
+
+        $existing_member = $pdo->prepare('SELECT id FROM members WHERE member_code = ?');
+        $existing_member->execute([$verified_student_id]);
+        if (!$existing_member->fetch()) {
+            $fail_onepass_login('Your verified OnePass student ID is not in this attendance system yet. Ask an officer to add it first.');
+        }
+
+        session_regenerate_id(true);
+        $_SESSION['onepass_student_id'] = $verified_student_id;
+        $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+    } catch (RuntimeException $exception) {
+        error_log('OnePass sign-in failed: ' . $exception->getMessage());
+        $fail_onepass_login('OnePass could not verify your account right now. Please try again or enter your Member/Student ID.');
+    }
+
+    header('Location: ' . $registration_url, true, 303);
+    exit();
+}
+if (!empty($_SESSION['user_id'])) {
+    $session_user = $pdo->prepare('SELECT username, role FROM users WHERE id = ?');
+    $session_user->execute([$_SESSION['user_id']]);
+    $current_user = $session_user->fetch();
+
+    if (!$current_user) {
+        $_SESSION = [];
+        session_destroy();
+        header('Location: index.php');
+        exit();
+    }
+
+    $_SESSION['username'] = $current_user['username'];
+    $_SESSION['role'] = $current_user['role'];
+    if (
+        $current_user['role'] === 'Super Admin'
+        && (int)($_SESSION['super_admin_verified_user_id'] ?? 0) !== (int)$_SESSION['user_id']
+    ) {
+        unset($_SESSION['user_id'], $_SESSION['username'], $_SESSION['role'], $_SESSION['super_admin_verified_user_id']);
+        session_regenerate_id(true);
+        header('Location: index.php');
+        exit();
+    }
+}
+if (empty($_SESSION['csrf_token'])) {
+    $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+}
+
+const ATTENDANCE_LATE_CUTOFF = '08:30:00';
+
+function attendance_status_class(string $status): string {
+    switch ($status) {
+        case 'Present':
+            return 'status-present';
+        case 'Late':
+            return 'status-late';
+        case 'Absent':
+            return 'status-absent';
+        default:
+            return 'status-pending';
+    }
+}
+
+function event_checkin_status(?string $checked_in_at, string $event_date, ?string $event_time): string {
+    if ($checked_in_at === null) {
+        return 'Not checked in';
+    }
+
+    if ($event_time === null || $event_time === '') {
+        return 'Present';
+    }
+
+    $timezone = new DateTimeZone('Asia/Manila');
+    $event_start = new DateTimeImmutable($event_date . ' ' . $event_time, $timezone);
+    $check_in = new DateTimeImmutable($checked_in_at, $timezone);
+
+    return $check_in > $event_start ? 'Late' : 'Present';
+}
+
+function save_event_image_upload($file): ?string {
+    if ($file === null) {
+        return null;
+    }
+
+    if (!is_array($file) || !isset($file['error']) || !is_int($file['error'])) {
+        throw new RuntimeException('Hindi valid ang event image upload.');
+    }
+
+    if ($file['error'] === UPLOAD_ERR_NO_FILE) {
+        return null;
+    }
+
+    if ($file['error'] !== UPLOAD_ERR_OK) {
+        $upload_errors = [
+            UPLOAD_ERR_INI_SIZE => 'Lampas sa server upload limit ang larawan. Pumili ng mas maliit na file.',
+            UPLOAD_ERR_FORM_SIZE => 'Lampas sa 5 MB ang larawan. Pumili ng mas maliit na file.',
+            UPLOAD_ERR_PARTIAL => 'Hindi kumpleto ang pag-upload ng larawan. Subukan muli.',
+            UPLOAD_ERR_NO_TMP_DIR => 'Hindi available ang temporary upload folder. Makipag-ugnayan sa hosting support.',
+            UPLOAD_ERR_CANT_WRITE => 'Hindi maisulat ang larawan sa server. Suriin ang storage permissions.',
+            UPLOAD_ERR_EXTENSION => 'Pinigilan ng server ang pag-upload ng larawan.',
+        ];
+        throw new RuntimeException($upload_errors[$file['error']] ?? 'Hindi na-upload ang larawan. Subukan muli.');
+    }
+
+    $temporary_path = $file['tmp_name'] ?? '';
+    $file_size = $file['size'] ?? 0;
+    if (!is_string($temporary_path) || !is_uploaded_file($temporary_path)) {
+        throw new RuntimeException('Hindi valid ang uploaded image file.');
+    }
+    if (!is_int($file_size) || $file_size < 1 || $file_size > 5 * 1024 * 1024) {
+        throw new RuntimeException('Ang event image ay dapat mas maliit sa 5 MB.');
+    }
+
+    $image_info = @getimagesize($temporary_path);
+    $extensions_by_mime = [
+        'image/jpeg' => 'jpg',
+        'image/png' => 'png',
+        'image/webp' => 'webp',
+    ];
+    $mime_type = is_array($image_info) ? ($image_info['mime'] ?? '') : '';
+    if (!isset($extensions_by_mime[$mime_type])) {
+        throw new RuntimeException('JPG, PNG, o WebP na larawan lamang ang maaaring i-upload.');
+    }
+
+    $width = (int)($image_info[0] ?? 0);
+    $height = (int)($image_info[1] ?? 0);
+    if ($width < 1 || $height < 1 || $width > 6000 || $height > 6000 || $width * $height > 25000000) {
+        throw new RuntimeException('Masyadong malaki ang dimensions ng larawan. Gumamit ng image na hanggang 6000 × 6000 pixels.');
+    }
+
+    $upload_directory = __DIR__ . DIRECTORY_SEPARATOR . 'uploads' . DIRECTORY_SEPARATOR . 'events';
+    if (!is_dir($upload_directory) && !@mkdir($upload_directory, 0755, true) && !is_dir($upload_directory)) {
+        throw new RuntimeException('Hindi magawa ang event image folder. Suriin ang hosting permissions.');
+    }
+    if (!is_writable($upload_directory)) {
+        throw new RuntimeException('Hindi writable ang event image folder. Suriin ang hosting permissions.');
+    }
+
+    $file_name = bin2hex(random_bytes(16)) . '.' . $extensions_by_mime[$mime_type];
+    $destination = $upload_directory . DIRECTORY_SEPARATOR . $file_name;
+    if (!move_uploaded_file($temporary_path, $destination)) {
+        throw new RuntimeException('Hindi ma-save ang event image. Subukan muli o suriin ang hosting permissions.');
+    }
+
+    return 'uploads/events/' . $file_name;
+}
+
+function remove_event_image_file(?string $image_path): void {
+    if ($image_path === null) {
+        return;
+    }
+
+    if (!preg_match('/\Auploads\/events\/[a-f0-9]{32}\.(?:jpg|png|webp)\z/', $image_path)) {
+        error_log('Refusing to remove event image with an unexpected path.');
+        return;
+    }
+
+    $image_file = __DIR__ . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $image_path);
+    if (is_file($image_file) && !unlink($image_file)) {
+        error_log('Failed to remove event image file: ' . $image_file);
+    }
+}
 
 // Audit Trail Helper Function
 function log_activity($pdo, $action, $details = '') {
@@ -44,31 +423,370 @@ function sanitize($data) {
 // --- SECTION 2: AUTHENTICATION & ROUTING LOGIC ---
 if (isset($_GET['action']) && $_GET['action'] === 'logout') {
     if (isset($_SESSION['user_id'])) {
-        log_activity($pdo, "User Logout", "User logged out.");
+        try {
+            log_activity($pdo, "User Logout", "User logged out.");
+        } catch (Throwable $e) {
+            error_log('Failed to record logout activity: ' . $e->getMessage());
+        }
     }
+    $_SESSION = [];
+    $cookie_params = session_get_cookie_params();
+    setcookie(
+        session_name(),
+        '',
+        time() - 42000,
+        $cookie_params['path'],
+        $cookie_params['domain'],
+        $cookie_params['secure'],
+        $cookie_params['httponly']
+    );
     session_destroy();
-    header("Location: index.php");
+    header("Location: index.php", true, 303);
+    exit();
+}
+
+if (isset($_GET['cancel_super_admin_login'])) {
+    unset($_SESSION['pending_super_admin_id'], $_SESSION['pending_super_admin_started_at']);
+    session_regenerate_id(true);
+    header('Location: index.php');
     exit();
 }
 
 $login_error = '';
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['login_btn'])) {
-    $username = sanitize($_POST['username']);
-    $password = $_POST['password'];
+$member_registration_error = '';
+$member_code = '';
+$first_name = '';
+$last_name = '';
+$department = '';
+$year_level = '';
+$section = '';
+$is_member_registration = isset($_GET['action']) && $_GET['action'] === 'register_member';
+$show_member_qr = $is_member_registration && ($_GET['registered'] ?? '') === 'member';
+if (!$show_member_qr) {
+    unset($_SESSION['registered_member_code']);
+}
+$registered_member_code = '';
+if ($show_member_qr) {
+    $registered_member_code = $_SESSION['registered_member_code'] ?? '';
+}
+$member_registration_success = $registered_member_code !== '';
 
-    if (!empty($username) && !empty($password)) {
+if (
+    ($_SESSION['role'] ?? '') === 'Staff'
+    && in_array($_GET['action'] ?? '', ['register_member', 'register_event'], true)
+) {
+    http_response_code(403);
+    exit('Staff accounts are read-only. Log out to use a public registration form.');
+}
+
+if ($is_member_registration && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['register_member_btn'])) {
+    $member_code = isset($_POST['member_code']) && is_string($_POST['member_code']) ? trim($_POST['member_code']) : '';
+    $first_name = isset($_POST['first_name']) && is_string($_POST['first_name']) ? trim($_POST['first_name']) : '';
+    $last_name = isset($_POST['last_name']) && is_string($_POST['last_name']) ? trim($_POST['last_name']) : '';
+    $department = isset($_POST['department']) && is_string($_POST['department']) ? trim($_POST['department']) : '';
+    $year_level = isset($_POST['year_level']) && is_string($_POST['year_level']) ? trim($_POST['year_level']) : '';
+    $section = isset($_POST['section']) && is_string($_POST['section']) ? trim($_POST['section']) : '';
+    $csrf_token = $_POST['csrf_token'] ?? '';
+
+    if (!is_string($csrf_token) || !hash_equals($_SESSION['csrf_token'], $csrf_token)) {
+        $member_registration_error = 'Nag-expire ang form. I-refresh ang page at subukan muli.';
+    } elseif (
+        $member_code === ''
+        || mb_strlen($member_code, 'UTF-8') > 50
+        || $first_name === ''
+        || mb_strlen($first_name, 'UTF-8') > 50
+        || $last_name === ''
+        || mb_strlen($last_name, 'UTF-8') > 50
+        || $department === ''
+        || mb_strlen($department, 'UTF-8') > 100
+        || !in_array($year_level, ['1', '2', '3', '4'], true)
+        || !in_array($section, ['A', 'B'], true)
+    ) {
+        $member_registration_error = 'Pakilagyan nang tama ang lahat ng fields.';
+    } else {
+        try {
+            $stmt = $pdo->prepare("INSERT INTO members (member_code, first_name, last_name, department, year_level, section) VALUES (?, ?, ?, ?, ?, ?)");
+            $stmt->execute([$member_code, $first_name, $last_name, $department, (int)$year_level, $section]);
+            log_activity($pdo, "Member Registration", "Registered member $member_code ($first_name $last_name)");
+            $_SESSION['registered_member_code'] = $member_code;
+            $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+            header("Location: index.php?action=register_member&registered=member");
+            exit();
+        } catch (PDOException $e) {
+            if ($e->getCode() === '23000') {
+                $member_registration_error = 'May nakarehistro na gamit ang Member/Student ID na iyan.';
+            } else {
+                throw $e;
+            }
+        }
+    }
+}
+
+$is_event_registration = isset($_GET['action']) && $_GET['action'] === 'register_event';
+$show_event_qr = $is_event_registration && ($_GET['registered'] ?? '') === 'event';
+if (!$show_event_qr) {
+    unset($_SESSION['registered_event_member_code'], $_SESSION['registered_event_title']);
+}
+$registered_event_member_code = $show_event_qr ? ($_SESSION['registered_event_member_code'] ?? '') : '';
+$registered_event_title = $show_event_qr ? ($_SESSION['registered_event_title'] ?? '') : '';
+$event_registration_error = '';
+$onepass_error = is_string($_SESSION['onepass_error'] ?? null) ? $_SESSION['onepass_error'] : '';
+unset($_SESSION['onepass_error']);
+$onepass_student_id = is_string($_SESSION['onepass_student_id'] ?? null)
+    ? $_SESSION['onepass_student_id']
+    : '';
+$event_member_code = $onepass_student_id;
+$has_scoped_event = array_key_exists('event_id', $_GET);
+$event_id_parameter = $_GET['event_id'] ?? null;
+$parsed_public_event_id = is_string($event_id_parameter) || is_int($event_id_parameter)
+    ? filter_var($event_id_parameter, FILTER_VALIDATE_INT)
+    : false;
+$public_event_id = $has_scoped_event && is_int($parsed_public_event_id) && $parsed_public_event_id > 0
+    ? $parsed_public_event_id
+    : ($has_scoped_event ? -1 : 0);
+$selected_event_id = $public_event_id;
+
+if ($is_event_registration && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['register_event_btn'])) {
+    $posted_member_code = isset($_POST['member_code']) && is_string($_POST['member_code'])
+        ? trim($_POST['member_code'])
+        : '';
+    $event_member_code = $onepass_student_id !== '' ? $onepass_student_id : $posted_member_code;
+    $selected_event_id = filter_var($_POST['event_id'] ?? null, FILTER_VALIDATE_INT) ?: 0;
+    $csrf_token = $_POST['csrf_token'] ?? '';
+
+    if (!is_string($csrf_token) || !hash_equals($_SESSION['csrf_token'], $csrf_token)) {
+        $event_registration_error = 'Nag-expire ang form. I-refresh ang page at subukan muli.';
+    } elseif ($has_scoped_event && $selected_event_id !== $public_event_id) {
+        $event_registration_error = 'Hindi tugma ang napiling event sa public registration link.';
+    } elseif ($event_member_code === '' || mb_strlen($event_member_code, 'UTF-8') > 50 || $selected_event_id < 1) {
+        $event_registration_error = 'Ilagay ang valid na Member/Student ID at pumili ng event.';
+    } else {
+        try {
+            $pdo->beginTransaction();
+            $event_stmt = $pdo->prepare("SELECT id, title, event_date, registration_open, slot_limit FROM events WHERE id = ? FOR UPDATE");
+            $event_stmt->execute([$selected_event_id]);
+            $event = $event_stmt->fetch();
+
+            if (!$event || !(int)$event['registration_open'] || $event['event_date'] < date('Y-m-d')) {
+                $event_registration_error = 'Hindi bukas ang registration para sa event na ito.';
+            } else {
+                $member_stmt = $pdo->prepare("SELECT id FROM members WHERE member_code = ?");
+                $member_stmt->execute([$event_member_code]);
+                $member = $member_stmt->fetch();
+
+                if (!$member) {
+                    $event_registration_error = 'Hindi nahanap ang Member/Student ID. Magparehistro muna bilang member.';
+                } else {
+                    $existing_stmt = $pdo->prepare("SELECT id, approval_status FROM event_registrations WHERE event_id = ? AND member_id = ?");
+                    $existing_stmt->execute([$selected_event_id, $member['id']]);
+                    $existing_registration = $existing_stmt->fetch();
+
+                    if ($existing_registration && $existing_registration['approval_status'] !== 'Rejected') {
+                        $event_registration_error = 'Naka-register na ang member na ito sa event.';
+                    } else {
+                        $count_stmt = $pdo->prepare("SELECT COUNT(*) FROM event_registrations WHERE event_id = ? AND approval_status IN ('Pending', 'Approved')");
+                        $count_stmt->execute([$selected_event_id]);
+                        $registration_count = (int)$count_stmt->fetchColumn();
+
+                        if ($registration_count >= (int)$event['slot_limit']) {
+                            $event_registration_error = 'Ubos na ang slots para sa event na ito.';
+                        } else {
+                            if ($existing_registration) {
+                                $insert_stmt = $pdo->prepare("
+                                    UPDATE event_registrations
+                                    SET approval_status = 'Pending', registered_at = CURRENT_TIMESTAMP, checked_in_at = NULL
+                                    WHERE id = ? AND approval_status = 'Rejected'
+                                ");
+                                $insert_stmt->execute([$existing_registration['id']]);
+                            } else {
+                                $insert_stmt = $pdo->prepare("INSERT INTO event_registrations (event_id, member_id) VALUES (?, ?)");
+                                $insert_stmt->execute([$selected_event_id, $member['id']]);
+                            }
+                            $pdo->commit();
+
+                            $_SESSION['registered_event_member_code'] = $event_member_code;
+                            $_SESSION['registered_event_title'] = $event['title'];
+                            $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+                            header("Location: index.php?action=register_event&registered=event" . ($has_scoped_event ? "&event_id=$public_event_id" : ''));
+                            exit();
+                        }
+                    }
+                }
+            }
+
+            $pdo->rollBack();
+        } catch (PDOException $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+
+            if (isset($e->errorInfo[1]) && (int)$e->errorInfo[1] === 1062) {
+                $event_registration_error = 'Naka-register na ang member na ito sa event.';
+            } else {
+                throw $e;
+            }
+        }
+    }
+}
+
+if ($is_event_registration):
+    $events_query = "
+        SELECT e.id, e.title, e.description, e.image_path, e.event_date, e.event_time, e.location, e.slot_limit,
+               (SELECT COUNT(*) FROM event_registrations er WHERE er.event_id = e.id AND er.approval_status IN ('Pending', 'Approved')) AS registration_count
+        FROM events e
+        WHERE e.registration_open = 1 AND e.event_date >= ?
+    ";
+    $events_parameters = [date('Y-m-d')];
+    if ($has_scoped_event) {
+        $events_query .= ' AND e.id = ?';
+        $events_parameters[] = $public_event_id;
+    }
+    $events_stmt = $pdo->prepare($events_query . ' ORDER BY e.event_date, e.event_time, e.id');
+    $events_stmt->execute($events_parameters);
+    $available_events = $events_stmt->fetchAll();
+    $available_events = array_values(array_filter($available_events, static function ($event) {
+        return (int)$event['registration_count'] < (int)$event['slot_limit'];
+    }));
+    require __DIR__ . '/templates/event-registration.php';
+    exit();
+endif;
+
+if ($is_member_registration):
+    require __DIR__ . '/templates/member-registration.php';
+    exit();
+endif;
+
+if (($_GET['page'] ?? '') === 'public_events'):
+    require __DIR__ . '/templates/public-events.php';
+    exit();
+endif;
+
+if (
+    $_SERVER['REQUEST_METHOD'] === 'POST'
+    && (isset($_POST['super_admin_setup_btn']) || isset($_POST['super_admin_verify_btn']))
+) {
+    $csrf_token = $_POST['csrf_token'] ?? '';
+    $pending_id = filter_var($_SESSION['pending_super_admin_id'] ?? null, FILTER_VALIDATE_INT);
+    $pending_since = (int)($_SESSION['pending_super_admin_started_at'] ?? 0);
+    if (!is_string($csrf_token) || !hash_equals($_SESSION['csrf_token'], $csrf_token)) {
+        $login_error = 'Nag-expire ang security form. I-refresh ang page at subukan muli.';
+    } elseif (
+        $pending_id === false || $pending_id < 1
+        || $pending_since < 1 || time() - $pending_since > 300
+    ) {
+        unset($_SESSION['pending_super_admin_id'], $_SESSION['pending_super_admin_started_at']);
+        $login_error = 'Nag-expire ang Super Admin verification. Mag-login muli.';
+    } else {
+        $stmt = $pdo->prepare('SELECT id, username, password, role, super_admin_password_hash, super_admin_failed_attempts, super_admin_locked_until FROM users WHERE id = ?');
+        $stmt->execute([$pending_id]);
+        $pending_user = $stmt->fetch();
+
+        if (!$pending_user || $pending_user['role'] !== 'Super Admin') {
+            unset($_SESSION['pending_super_admin_id'], $_SESSION['pending_super_admin_started_at']);
+            $login_error = 'Hindi valid ang Super Admin login. Mag-login muli.';
+        } elseif (
+            $pending_user['super_admin_locked_until'] !== null
+            && strtotime($pending_user['super_admin_locked_until']) > time()
+        ) {
+            $login_error = 'Pansamantalang naka-lock ang Super Admin verification. Subukan muli pagkalipas ng 15 minuto.';
+        } elseif (isset($_POST['super_admin_setup_btn'])) {
+            $primary_password = isset($_POST['primary_password']) && is_string($_POST['primary_password']) ? $_POST['primary_password'] : '';
+            $second_password = isset($_POST['second_password']) && is_string($_POST['second_password']) ? $_POST['second_password'] : '';
+            $confirm_password = isset($_POST['confirm_second_password']) && is_string($_POST['confirm_second_password']) ? $_POST['confirm_second_password'] : '';
+
+            if ($pending_user['super_admin_password_hash'] !== null) {
+                $login_error = 'Naka-setup na ang pangalawang password. Gamitin ang verification form.';
+            } elseif (!password_verify($primary_password, $pending_user['password'])) {
+                $stmt = $pdo->prepare(
+                    'UPDATE users SET super_admin_failed_attempts = LEAST(super_admin_failed_attempts + 1, 5), '
+                    . 'super_admin_locked_until = CASE WHEN super_admin_failed_attempts + 1 >= 5 THEN DATE_ADD(NOW(), INTERVAL 15 MINUTE) ELSE super_admin_locked_until END '
+                    . 'WHERE id = ? AND role = ?'
+                );
+                $stmt->execute([$pending_id, 'Super Admin']);
+                $login_error = (int)$pending_user['super_admin_failed_attempts'] >= 4
+                    ? 'Hindi tama ang kasalukuyang password. Naka-lock ang verification nang 15 minuto.'
+                    : 'Hindi tama ang kasalukuyang password.';
+            } elseif (
+                strlen($second_password) < 12
+                || strlen($second_password) > 4096
+                || $second_password !== $confirm_password
+                || hash_equals($primary_password, $second_password)
+            ) {
+                $login_error = 'Gumamit ng magkaibang pangalawang password na may hindi bababa sa 12 character at ilagay ito nang magkapareho sa confirmation.';
+            } else {
+                $second_hash = password_hash($second_password, PASSWORD_DEFAULT);
+                $stmt = $pdo->prepare('UPDATE users SET super_admin_password_hash = ?, super_admin_failed_attempts = 0, super_admin_locked_until = NULL WHERE id = ? AND role = ? AND super_admin_password_hash IS NULL');
+                $stmt->execute([$second_hash, $pending_id, 'Super Admin']);
+                if ($stmt->rowCount() !== 1) {
+                    http_response_code(409);
+                    exit('Hindi na-save ang pangalawang password. I-refresh ang page at mag-login muli.');
+                }
+                $pending_user['super_admin_password_hash'] = $second_hash;
+            }
+        } else {
+            $second_password = isset($_POST['second_password']) && is_string($_POST['second_password']) ? $_POST['second_password'] : '';
+            if (
+                $pending_user['super_admin_password_hash'] === null
+                || !password_verify($second_password, $pending_user['super_admin_password_hash'])
+            ) {
+                $stmt = $pdo->prepare(
+                    'UPDATE users SET super_admin_failed_attempts = LEAST(super_admin_failed_attempts + 1, 5), '
+                    . 'super_admin_locked_until = CASE WHEN super_admin_failed_attempts + 1 >= 5 THEN DATE_ADD(NOW(), INTERVAL 15 MINUTE) ELSE super_admin_locked_until END '
+                    . 'WHERE id = ? AND role = ?'
+                );
+                $stmt->execute([$pending_id, 'Super Admin']);
+                $login_error = (int)$pending_user['super_admin_failed_attempts'] >= 4
+                    ? 'Maling pangalawang password. Naka-lock ang verification nang 15 minuto.'
+                    : 'Maling pangalawang password.';
+            } else {
+                $stmt = $pdo->prepare('UPDATE users SET super_admin_failed_attempts = 0, super_admin_locked_until = NULL WHERE id = ?');
+                $stmt->execute([$pending_id]);
+            }
+        }
+
+        if ($login_error === '' && !empty($pending_user['super_admin_password_hash'])) {
+            session_regenerate_id(true);
+            $_SESSION['user_id'] = (int)$pending_user['id'];
+            $_SESSION['username'] = $pending_user['username'];
+            $_SESSION['role'] = 'Super Admin';
+            $_SESSION['super_admin_verified_user_id'] = (int)$pending_user['id'];
+            unset($_SESSION['pending_super_admin_id'], $_SESSION['pending_super_admin_started_at']);
+            log_activity($pdo, 'User Login', "Super Admin {$pending_user['username']} completed two-password login.");
+            header('Location: index.php?page=dashboard');
+            exit();
+        }
+    }
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['login_btn'])) {
+    $username = isset($_POST['username']) && is_string($_POST['username']) ? trim($_POST['username']) : '';
+    $password = isset($_POST['password']) && is_string($_POST['password']) ? $_POST['password'] : '';
+    $csrf_token = $_POST['csrf_token'] ?? '';
+
+    if (!is_string($csrf_token) || !hash_equals($_SESSION['csrf_token'], $csrf_token)) {
+        $login_error = 'Nag-expire ang login form. I-refresh ang page at subukan muli.';
+    } elseif (!empty($username) && !empty($password)) {
         $stmt = $pdo->prepare("SELECT * FROM users WHERE username = ?");
         $stmt->execute([$username]);
         $user = $stmt->fetch();
 
         if ($user && password_verify($password, $user['password'])) {
-            $_SESSION['user_id'] = $user['id'];
-            $_SESSION['username'] = $user['username'];
-            $_SESSION['role'] = $user['role'];
+            if ($user['role'] === 'Super Admin') {
+                session_regenerate_id(true);
+                $_SESSION['pending_super_admin_id'] = (int)$user['id'];
+                $_SESSION['pending_super_admin_started_at'] = time();
+                header('Location: index.php?super_admin_step=1');
+                exit();
+            } else {
+                session_regenerate_id(true);
+                $_SESSION['user_id'] = (int)$user['id'];
+                $_SESSION['username'] = $user['username'];
+                $_SESSION['role'] = $user['role'];
 
-            log_activity($pdo, "User Login", "User {$user['username']} successfully logged in.");
-            header("Location: index.php?page=dashboard");
-            exit();
+                log_activity($pdo, "User Login", "User {$user['username']} successfully logged in.");
+                header("Location: index.php?page=dashboard");
+                exit();
+            }
         } else {
             $login_error = "Maling username o password.";
         }
@@ -79,52 +797,315 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['login_btn'])) {
 
 // Render Login Page if not logged in
 if (!isset($_SESSION['user_id'])) {
-?>
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <title>Login - Digital Attendance System</title>
-    <style>
-        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #121212; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; color: #ffffff; }
-        .login-card { background: #1e1e1e; padding: 35px; border-radius: 8px; box-shadow: 0 4px 20px rgba(220, 38, 38, 0.25); width: 100%; max-width: 380px; border: 1px solid #dc2626; }
-        .login-card h2 { margin-top: 0; color: #dc2626; text-align: center; text-transform: uppercase; letter-spacing: 1px; }
-        .form-group { margin-bottom: 18px; }
-        .form-group label { display: block; margin-bottom: 6px; color: #cccccc; font-size: 14px; }
-        .form-group input { width: 100%; padding: 10px; border: 1px solid #333333; background: #2a2a2a; color: #ffffff; border-radius: 4px; box-sizing: border-box; }
-        .form-group input:focus { border-color: #dc2626; outline: none; }
-        .btn-submit { width: 100%; padding: 11px; background: #dc2626; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 16px; font-weight: bold; text-transform: uppercase; transition: 0.3s; }
-        .btn-submit:hover { background: #b91c1c; }
-        .alert { color: #ffffff; background: #991b1b; padding: 10px; border-radius: 4px; font-size: 14px; margin-bottom: 15px; text-align: center; border: 1px solid #dc2626; }
-    </style>
-</head>
-<body>
-    <div class="login-card">
-        <h2>System Login</h2>
-        <?php if ($login_error): ?>
-            <div class="alert"><?= $login_error ?></div>
-        <?php endif; ?>
-        <form method="POST" action="index.php">
-            <div class="form-group">
-                <label>Username</label>
-                <input type="text" name="username" required>
-            </div>
-            <div class="form-group">
-                <label>Password</label>
-                <input type="password" name="password" required>
-            </div>
-            <button type="submit" name="login_btn" class="btn-submit">Login</button>
-        </form>
-    </div>
-</body>
-</html>
-<?php
+    $pending_super_admin = null;
+    $pending_since = (int)($_SESSION['pending_super_admin_started_at'] ?? 0);
+    $pending_id = filter_var($_SESSION['pending_super_admin_id'] ?? null, FILTER_VALIDATE_INT);
+    if ($pending_id !== false && $pending_id > 0 && $pending_since > 0 && time() - $pending_since <= 300) {
+        $stmt = $pdo->prepare('SELECT id, username, super_admin_password_hash FROM users WHERE id = ? AND role = ?');
+        $stmt->execute([$pending_id, 'Super Admin']);
+        $pending_super_admin = $stmt->fetch();
+    } else {
+        unset($_SESSION['pending_super_admin_id'], $_SESSION['pending_super_admin_started_at']);
+    }
+    require __DIR__ . '/templates/login.php';
     exit();
 }
 
 
 // --- SECTION 3: CRUD & HANDLERS ---
 $page = $_GET['page'] ?? 'dashboard';
+$is_super_admin = ($_SESSION['role'] ?? '') === 'Super Admin';
+$is_admin = in_array($_SESSION['role'] ?? '', ['Committees', 'President', 'Vice President', 'Super Admin'], true);
+$admin_mutation_actions = [
+    'action_event_create',
+    'action_event_image_update',
+    'action_event_toggle',
+    'action_event_registration_approval',
+    'action_event_registration_delete',
+    'action_event_checkin',
+    'action_member_add',
+    'action_user_add',
+    'action_user_update',
+    'action_user_delete',
+    'action_attendance_delete',
+    'action_take_attendance',
+];
+$requested_mutation = array_intersect($admin_mutation_actions, array_keys($_POST)) !== []
+    || isset($_GET['action_member_delete']);
+
+if (!$is_admin && $requested_mutation) {
+    http_response_code(403);
+    exit('Staff accounts are read-only. Contact a management-role account (Committees, President, Vice President, or Super Admin) to make changes.');
+}
+
+if ($requested_mutation && (isset($_POST['action_user_add']) || isset($_POST['action_user_delete'])) && !$is_super_admin) {
+    http_response_code(403);
+    exit('Only the Super Admin can create or delete system users.');
+}
+
+if (isset($_POST['action_event_create'])) {
+    $csrf_token = $_POST['csrf_token'] ?? '';
+    $title = isset($_POST['title']) && is_string($_POST['title']) ? trim($_POST['title']) : '';
+    $description = isset($_POST['description']) && is_string($_POST['description']) ? trim($_POST['description']) : '';
+    $event_date = isset($_POST['event_date']) && is_string($_POST['event_date']) ? $_POST['event_date'] : '';
+    $event_time = isset($_POST['event_time']) && is_string($_POST['event_time']) ? $_POST['event_time'] : '';
+    $location = isset($_POST['location']) && is_string($_POST['location']) ? trim($_POST['location']) : '';
+    $slot_limit = filter_var($_POST['slot_limit'] ?? null, FILTER_VALIDATE_INT);
+    $valid_date = DateTime::createFromFormat('Y-m-d', $event_date);
+
+    if (!is_string($csrf_token) || !hash_equals($_SESSION['csrf_token'], $csrf_token)) {
+        $_SESSION['msg_err'] = 'Nag-expire ang form. I-refresh ang page at subukan muli.';
+    } elseif (
+        $title === '' || mb_strlen($title, 'UTF-8') > 150
+        || $location === '' || mb_strlen($location, 'UTF-8') > 150
+        || !$valid_date || $valid_date->format('Y-m-d') !== $event_date
+        || ($event_time !== '' && !preg_match('/^(?:[01]\d|2[0-3]):[0-5]\d$/', $event_time))
+        || $slot_limit === false || $slot_limit < 1
+        || mb_strlen($description, 'UTF-8') > 65535
+    ) {
+        $_SESSION['msg_err'] = 'Pakisuri ang event title, date, location, at slot limit.';
+    } else {
+        $event_image_path = null;
+        $event_image_error = null;
+        try {
+            $event_image_path = save_event_image_upload($_FILES['event_image'] ?? null);
+        } catch (RuntimeException $e) {
+            $event_image_error = $e->getMessage();
+            $_SESSION['msg_err'] = $event_image_error;
+        }
+
+        if ($event_image_error === null) {
+            try {
+                $stmt = $pdo->prepare("
+                    INSERT INTO events (title, description, image_path, event_date, event_time, location, slot_limit, created_by)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ");
+                $stmt->execute([
+                    $title,
+                    $description !== '' ? $description : null,
+                    $event_image_path,
+                    $event_date,
+                    $event_time !== '' ? $event_time : null,
+                    $location,
+                    $slot_limit,
+                    $_SESSION['user_id'],
+                ]);
+            } catch (PDOException $e) {
+                remove_event_image_file($event_image_path);
+                throw $e;
+            }
+            log_activity($pdo, 'Create Event', "Created event: $title");
+            $_SESSION['msg'] = 'Matagumpay na nadagdag ang event.';
+        }
+    }
+    header('Location: index.php?page=events');
+    exit();
+}
+
+if (isset($_POST['action_event_image_update'])) {
+    $csrf_token = $_POST['csrf_token'] ?? '';
+    $event_id = filter_var($_POST['event_id'] ?? null, FILTER_VALIDATE_INT) ?: 0;
+
+    if (!is_string($csrf_token) || !hash_equals($_SESSION['csrf_token'], $csrf_token)) {
+        $_SESSION['msg_err'] = 'Nag-expire ang form. I-refresh ang page at subukan muli.';
+    } elseif ($event_id < 1) {
+        $_SESSION['msg_err'] = 'Hindi valid ang event.';
+    } else {
+        $event_image_path = null;
+        $event_image_error = null;
+        try {
+            $event_image_path = save_event_image_upload($_FILES['event_image'] ?? null);
+        } catch (RuntimeException $e) {
+            $event_image_error = $e->getMessage();
+        }
+
+        if ($event_image_error !== null) {
+            $_SESSION['msg_err'] = $event_image_error;
+        } elseif ($event_image_path === null) {
+            $_SESSION['msg_err'] = 'Pumili muna ng larawan para sa event.';
+        } else {
+            $event_stmt = $pdo->prepare('SELECT image_path FROM events WHERE id = ?');
+            $event_stmt->execute([$event_id]);
+            $existing_event = $event_stmt->fetch();
+
+            if (!$existing_event) {
+                remove_event_image_file($event_image_path);
+                $_SESSION['msg_err'] = 'Hindi nahanap ang event.';
+            } else {
+                try {
+                    $update_stmt = $pdo->prepare('UPDATE events SET image_path = ? WHERE id = ?');
+                    $update_stmt->execute([$event_image_path, $event_id]);
+                } catch (PDOException $e) {
+                    remove_event_image_file($event_image_path);
+                    throw $e;
+                }
+
+                if (is_string($existing_event['image_path'])) {
+                    remove_event_image_file($existing_event['image_path']);
+                }
+                log_activity($pdo, 'Update Event Image', "Updated image for event ID: $event_id");
+                $_SESSION['msg'] = 'Matagumpay na na-update ang event image.';
+            }
+        }
+    }
+
+    header('Location: index.php?page=events');
+    exit();
+}
+
+if (isset($_POST['action_event_toggle'])) {
+    $csrf_token = $_POST['csrf_token'] ?? '';
+    $event_id = filter_var($_POST['event_id'] ?? null, FILTER_VALIDATE_INT) ?: 0;
+    $registration_open = ($_POST['registration_open'] ?? '') === '1' ? 1 : 0;
+
+    if (!is_string($csrf_token) || !hash_equals($_SESSION['csrf_token'], $csrf_token)) {
+        $_SESSION['msg_err'] = 'Nag-expire ang form. I-refresh ang page at subukan muli.';
+    } elseif ($event_id < 1) {
+        $_SESSION['msg_err'] = 'Hindi valid ang event.';
+    } else {
+        $stmt = $pdo->prepare('UPDATE events SET registration_open = ? WHERE id = ?');
+        $stmt->execute([$registration_open, $event_id]);
+        $_SESSION['msg'] = $stmt->rowCount() > 0 ? 'Na-update ang event registration status.' : 'Walang nabagong event.';
+        log_activity($pdo, 'Update Event', "Updated registration status for event ID: $event_id");
+    }
+    header('Location: index.php?page=events');
+    exit();
+}
+
+if (isset($_POST['action_event_registration_delete'])) {
+    $csrf_token = $_POST['csrf_token'] ?? '';
+    $event_id = filter_var($_POST['event_id'] ?? null, FILTER_VALIDATE_INT) ?: 0;
+    $registration_id = filter_var($_POST['registration_id'] ?? null, FILTER_VALIDATE_INT) ?: 0;
+
+    if (!is_string($csrf_token) || !hash_equals($_SESSION['csrf_token'], $csrf_token)) {
+        $_SESSION['msg_err'] = 'Nag-expire ang form. I-refresh ang page at subukan muli.';
+    } elseif ($event_id < 1 || $registration_id < 1) {
+        $_SESSION['msg_err'] = 'Hindi valid ang event registration.';
+    } else {
+        $stmt = $pdo->prepare("
+            DELETE FROM event_registrations
+            WHERE id = ? AND event_id = ?
+        ");
+        $stmt->execute([$registration_id, $event_id]);
+
+        if ($stmt->rowCount() > 0) {
+            $_SESSION['msg'] = 'Inalis ang member sa event roster at nabakante ang slot.';
+            log_activity($pdo, 'Delete Event Registration', "Deleted registration ID: $registration_id from event ID: $event_id");
+        } else {
+            $_SESSION['msg_err'] = 'Hindi nakita ang registration na aalisin sa roster.';
+        }
+    }
+    header('Location: index.php?page=event_attendance&event_id=' . $event_id);
+    exit();
+}
+
+if (isset($_POST['action_event_registration_approval'])) {
+    $csrf_token = $_POST['csrf_token'] ?? '';
+    $event_id = filter_var($_POST['event_id'] ?? null, FILTER_VALIDATE_INT) ?: 0;
+    $registration_id = filter_var($_POST['registration_id'] ?? null, FILTER_VALIDATE_INT) ?: 0;
+    $approval_status = $_POST['approval_status'] ?? '';
+
+    if (!is_string($csrf_token) || !hash_equals($_SESSION['csrf_token'], $csrf_token)) {
+        $_SESSION['msg_err'] = 'Nag-expire ang form. I-refresh ang page at subukan muli.';
+    } elseif (
+        $event_id < 1 || $registration_id < 1
+        || !in_array($approval_status, ['Approved', 'Rejected'], true)
+    ) {
+        $_SESSION['msg_err'] = 'Hindi valid ang approval request.';
+    } else {
+        $stmt = $pdo->prepare("
+            UPDATE event_registrations
+            SET approval_status = ?
+            WHERE id = ? AND event_id = ? AND approval_status = 'Pending'
+        ");
+        $stmt->execute([$approval_status, $registration_id, $event_id]);
+
+        if ($stmt->rowCount() > 0) {
+            $_SESSION['msg'] = $approval_status === 'Approved'
+                ? 'Na-approve ang event registration.'
+                : 'Na-reject ang event registration at nabakante ang slot.';
+            log_activity(
+                $pdo,
+                $approval_status === 'Approved' ? 'Approve Event Registration' : 'Reject Event Registration',
+                "Set registration ID: $registration_id to $approval_status for event ID: $event_id"
+            );
+        } else {
+            $_SESSION['msg_err'] = 'Hindi na pending ang registration o hindi ito nakita.';
+        }
+    }
+    header('Location: index.php?page=event_attendance&event_id=' . $event_id);
+    exit();
+}
+
+if (isset($_POST['action_event_checkin'])) {
+    unset($_SESSION['msg_status']);
+    unset($_SESSION['event_checkin_result']);
+    $csrf_token = $_POST['csrf_token'] ?? '';
+    $event_id = filter_var($_POST['event_id'] ?? null, FILTER_VALIDATE_INT) ?: 0;
+    $member_code = isset($_POST['member_code']) && is_string($_POST['member_code']) ? trim($_POST['member_code']) : '';
+
+    if (!is_string($csrf_token) || !hash_equals($_SESSION['csrf_token'], $csrf_token)) {
+        $_SESSION['msg_err'] = 'Nag-expire ang form. I-refresh ang page at subukan muli.';
+        $_SESSION['event_checkin_result'] = ['type' => 'error', 'message' => $_SESSION['msg_err']];
+    } elseif ($event_id < 1 || $member_code === '' || mb_strlen($member_code, 'UTF-8') > 50) {
+        $_SESSION['msg_err'] = 'Mag-scan o maglagay ng valid na Member/Student ID.';
+        $_SESSION['event_checkin_result'] = ['type' => 'error', 'message' => $_SESSION['msg_err']];
+    } else {
+        try {
+            $pdo->beginTransaction();
+            $registration_stmt = $pdo->prepare("
+                SELECT er.id, er.checked_in_at, er.approval_status, m.first_name, m.last_name
+                FROM event_registrations er
+                JOIN members m ON m.id = er.member_id
+                WHERE er.event_id = ? AND m.member_code = ?
+                FOR UPDATE
+            ");
+            $registration_stmt->execute([$event_id, $member_code]);
+            $registration = $registration_stmt->fetch();
+
+            if (!$registration) {
+                $_SESSION['msg_err'] = 'Hindi naka-register ang member na ito sa event na pinili.';
+                $_SESSION['event_checkin_result'] = ['type' => 'error', 'message' => $_SESSION['msg_err']];
+            } elseif ($registration['checked_in_at'] !== null) {
+                $_SESSION['msg_err'] = 'Naka-check in na ang member na ito sa event.';
+                $_SESSION['event_checkin_result'] = ['type' => 'error', 'message' => $_SESSION['msg_err']];
+            } elseif ($registration['approval_status'] !== 'Approved') {
+                $_SESSION['msg_err'] = $registration['approval_status'] === 'Pending'
+                    ? 'Pending pa ang registration na ito. Kailangan munang i-approve ng authorized officer.'
+                    : 'Rejected ang registration na ito at hindi maaaring mag-check in.';
+                $_SESSION['event_checkin_result'] = ['type' => 'error', 'message' => $_SESSION['msg_err']];
+            } else {
+                $event_stmt = $pdo->prepare('SELECT event_date, event_time FROM events WHERE id = ?');
+                $event_stmt->execute([$event_id]);
+                $event_details = $event_stmt->fetch();
+                if (!$event_details) {
+                    throw new RuntimeException('Event disappeared during check-in.');
+                }
+                $checked_in_at = new DateTimeImmutable('now', new DateTimeZone('Asia/Manila'));
+                $checkin_time = $checked_in_at->format('Y-m-d H:i:s');
+                $update_stmt = $pdo->prepare('UPDATE event_registrations SET checked_in_at = ? WHERE id = ? AND checked_in_at IS NULL');
+                $update_stmt->execute([$checkin_time, $registration['id']]);
+                $event_status = event_checkin_status($checkin_time, $event_details['event_date'], $event_details['event_time']);
+                $_SESSION['msg'] = 'Event check-in recorded para kay ' . $registration['first_name'] . ' ' . $registration['last_name'] . '.';
+                $_SESSION['msg_status'] = $event_status;
+                $_SESSION['event_checkin_result'] = [
+                    'type' => 'success',
+                    'status' => $event_status,
+                    'message' => $_SESSION['msg'],
+                ];
+                log_activity($pdo, 'Event Check-in', "Checked in member $member_code for event ID: $event_id");
+            }
+            $pdo->commit();
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+    header('Location: index.php?page=event_attendance&event_id=' . $event_id);
+    exit();
+}
 
 // CRUD: Add Member
 if (isset($_POST['action_member_add'])) {
@@ -132,10 +1113,16 @@ if (isset($_POST['action_member_add'])) {
     $fname = sanitize($_POST['first_name']);
     $lname = sanitize($_POST['last_name']);
     $dept = sanitize($_POST['department']);
+    $member_year_level = isset($_POST['year_level']) && is_string($_POST['year_level']) ? $_POST['year_level'] : '';
+    $member_section = isset($_POST['section']) && is_string($_POST['section']) ? $_POST['section'] : '';
 
-    if (!empty($code) && !empty($fname) && !empty($lname)) {
-        $stmt = $pdo->prepare("INSERT INTO members (member_code, first_name, last_name, department) VALUES (?, ?, ?, ?)");
-        $stmt->execute([$code, $fname, $lname, $dept]);
+    if (
+        $code !== '' && $fname !== '' && $lname !== '' && $dept !== ''
+        && in_array($member_year_level, ['1', '2', '3', '4'], true)
+        && in_array($member_section, ['A', 'B'], true)
+    ) {
+        $stmt = $pdo->prepare("INSERT INTO members (member_code, first_name, last_name, department, year_level, section) VALUES (?, ?, ?, ?, ?, ?)");
+        $stmt->execute([$code, $fname, $lname, $dept, (int)$member_year_level, $member_section]);
         log_activity($pdo, "Create Member", "Added member $code ($fname $lname)");
     }
     header("Location: index.php?page=members");
@@ -154,38 +1141,142 @@ if (isset($_GET['action_member_delete'])) {
 
 // CRUD: Add User
 if (isset($_POST['action_user_add'])) {
-    $uname = sanitize($_POST['username']);
-    $pword = password_hash($_POST['password'], PASSWORD_DEFAULT);
-    $fname = sanitize($_POST['full_name']);
-    $role  = sanitize($_POST['role']);
+    $csrf_token = $_POST['csrf_token'] ?? '';
+    if (!is_string($csrf_token) || !hash_equals($_SESSION['csrf_token'], $csrf_token)) {
+        http_response_code(403);
+        exit('Invalid security token. Please refresh the page and try again.');
+    }
 
-    if (!empty($uname) && !empty($_POST['password'])) {
+    $uname = isset($_POST['username']) && is_string($_POST['username']) ? trim($_POST['username']) : '';
+    $password = isset($_POST['password']) && is_string($_POST['password']) ? $_POST['password'] : '';
+    $fname = isset($_POST['full_name']) && is_string($_POST['full_name']) ? trim($_POST['full_name']) : '';
+    $role = isset($_POST['role']) && is_string($_POST['role']) ? $_POST['role'] : '';
+
+    if ($uname !== '' && $password !== '' && $fname !== '' && in_array($role, ['Committees', 'President', 'Vice President', 'Staff'], true)) {
+        $pword = password_hash($password, PASSWORD_DEFAULT);
         $stmt = $pdo->prepare("INSERT INTO users (username, password, full_name, role) VALUES (?, ?, ?, ?)");
-        $stmt->execute([$uname, $pword, $fname, $role]);
+        $stmt->execute([sanitize($uname), $pword, sanitize($fname), $role]);
         log_activity($pdo, "Create User", "Created system user: $uname");
+    } else {
+        http_response_code(422);
+        exit('Provide a username, password, full name, and a valid officer role.');
     }
     header("Location: index.php?page=users");
     exit();
 }
 
+// CRUD: Update User
+if (isset($_POST['action_user_update'])) {
+    $csrf_token = $_POST['csrf_token'] ?? '';
+    if (!is_string($csrf_token) || !hash_equals($_SESSION['csrf_token'], $csrf_token)) {
+        http_response_code(403);
+        exit('Invalid security token. Please refresh the page and try again.');
+    }
+
+    $id = filter_var($_POST['action_user_update'], FILTER_VALIDATE_INT);
+    $uname = isset($_POST['username']) && is_string($_POST['username']) ? trim($_POST['username']) : '';
+    $fname = isset($_POST['full_name']) && is_string($_POST['full_name']) ? trim($_POST['full_name']) : '';
+    $password = isset($_POST['password']) && is_string($_POST['password']) ? $_POST['password'] : '';
+    $role = isset($_POST['role']) && is_string($_POST['role']) ? $_POST['role'] : '';
+
+    if (
+        $id === false || $id < 1
+        || $uname === '' || strlen($uname) > 50
+        || $fname === '' || strlen($fname) > 100
+        || ($password !== '' && strlen($password) > 4096)
+        || !in_array($role, ['Committees', 'President', 'Vice President', 'Staff'], true)
+    ) {
+        http_response_code(422);
+        exit('Provide a valid username, full name, optional password, and officer role.');
+    }
+
+    $existing_user = $pdo->prepare('SELECT role FROM users WHERE id = ?');
+    $existing_user->execute([$id]);
+    $target_user = $existing_user->fetch();
+    if (!$target_user) {
+        http_response_code(404);
+        exit('System user not found.');
+    }
+    if ($target_user['role'] === 'Super Admin') {
+        http_response_code(403);
+        exit('The Super Admin account cannot be edited here.');
+    }
+
+    if ($password === '') {
+        $stmt = $pdo->prepare("UPDATE users SET username = ?, full_name = ?, role = ? WHERE id = ? AND role <> 'Super Admin'");
+        $stmt->execute([sanitize($uname), sanitize($fname), $role, $id]);
+    } else {
+        $password_hash = password_hash($password, PASSWORD_DEFAULT);
+        $stmt = $pdo->prepare("UPDATE users SET username = ?, full_name = ?, role = ?, password = ? WHERE id = ? AND role <> 'Super Admin'");
+        $stmt->execute([sanitize($uname), sanitize($fname), $role, $password_hash, $id]);
+    }
+
+    log_activity($pdo, 'Update User', "Updated system user ID: $id");
+    header('Location: index.php?page=users');
+    exit();
+}
+
 // CRUD: Delete User
-if (isset($_GET['action_user_delete'])) {
-    $id = (int)$_GET['action_user_delete'];
+if (isset($_POST['action_user_delete'])) {
+    $csrf_token = $_POST['csrf_token'] ?? '';
+    if (!is_string($csrf_token) || !hash_equals($_SESSION['csrf_token'], $csrf_token)) {
+        http_response_code(403);
+        exit('Invalid security token. Please refresh the page and try again.');
+    }
+
+    $id = filter_var($_POST['action_user_delete'], FILTER_VALIDATE_INT);
+    if ($id === false || $id < 1) {
+        http_response_code(422);
+        exit('Invalid system user ID.');
+    }
     if ($id !== $_SESSION['user_id']) {
-        $stmt = $pdo->prepare("DELETE FROM users WHERE id = ?");
+        $stmt = $pdo->prepare("DELETE FROM users WHERE id = ? AND role <> 'Super Admin'");
         $stmt->execute([$id]);
-        log_activity($pdo, "Delete User", "Deleted system user ID: $id");
+        if ($stmt->rowCount() > 0) {
+            log_activity($pdo, "Delete User", "Deleted system user ID: $id");
+        }
     }
     header("Location: index.php?page=users");
+    exit();
+}
+
+if (isset($_POST['action_attendance_delete'])) {
+    $csrf_token = $_POST['csrf_token'] ?? '';
+    $attendance_id = filter_var($_POST['attendance_id'] ?? null, FILTER_VALIDATE_INT) ?: 0;
+    $selected_date = isset($_POST['filter_date']) && is_string($_POST['filter_date']) ? $_POST['filter_date'] : '';
+    $parsed_date = DateTimeImmutable::createFromFormat('!Y-m-d', $selected_date);
+
+    if (!is_string($csrf_token) || !hash_equals($_SESSION['csrf_token'], $csrf_token)) {
+        $_SESSION['msg_err'] = 'Nag-expire ang form. I-refresh ang page at subukan muli.';
+    } elseif (
+        $attendance_id < 1
+        || !$parsed_date
+        || $parsed_date->format('Y-m-d') !== $selected_date
+    ) {
+        $_SESSION['msg_err'] = 'Hindi valid ang attendance record o petsa.';
+    } else {
+        $stmt = $pdo->prepare('DELETE FROM attendance WHERE id = ? AND attendance_date = ?');
+        $stmt->execute([$attendance_id, $selected_date]);
+
+        if ($stmt->rowCount() > 0) {
+            $_SESSION['msg'] = 'Matagumpay na nabura ang attendance record.';
+            log_activity($pdo, 'Delete Attendance', "Deleted attendance record ID: $attendance_id for $selected_date");
+        } else {
+            $_SESSION['msg_err'] = 'Hindi nakita ang attendance record para sa petsang ito.';
+        }
+    }
+    header('Location: index.php?page=reports&filter_date=' . rawurlencode($selected_date));
     exit();
 }
 
 // Attendance Processing
 if (isset($_POST['action_take_attendance'])) {
+    unset($_SESSION['msg_status']);
     $member_code = sanitize($_POST['member_code']);
-    $status      = sanitize($_POST['status'] ?? 'Present');
-    $date        = date('Y-m-d');
-    $time        = date('H:i:s');
+    $attendance_time = new DateTimeImmutable('now', new DateTimeZone('Asia/Manila'));
+    $date        = $attendance_time->format('Y-m-d');
+    $time        = $attendance_time->format('H:i:s');
+    $status      = (strtotime($time) > strtotime(ATTENDANCE_LATE_CUTOFF)) ? 'Late' : 'Present';
 
     $m_stmt = $pdo->prepare("SELECT id, first_name, last_name FROM members WHERE member_code = ?");
     $m_stmt->execute([$member_code]);
@@ -198,8 +1289,9 @@ if (isset($_POST['action_take_attendance'])) {
         if (!$chk->fetch()) {
             $stmt = $pdo->prepare("INSERT INTO attendance (member_id, attendance_date, status, time_in) VALUES (?, ?, ?, ?)");
             $stmt->execute([$member_id, $date, $status, $time]);
-            log_activity($pdo, "Record Attendance", "Recorded $status for Member: {$member['first_name']} {$member['last_name']} ($member_code)");
-            $_SESSION['msg'] = "Narecord nang matagumpay ang attendance para kay {$member['first_name']} {$member['last_name']}!";
+            log_activity($pdo, "Record Attendance", "Recorded $status for Member: {$member['first_name']} {$member['last_name']} ($member_code) at $time");
+            $_SESSION['msg'] = "Narecord nang matagumpay ang attendance para kay {$member['first_name']} {$member['last_name']} bilang {$status} sa {$time}.";
+            $_SESSION['msg_status'] = $status;
         } else {
             $_SESSION['msg_err'] = "Narecord na ang attendance ngayong araw para sa estudyanteng ito!";
         }
@@ -209,469 +1301,4 @@ if (isset($_POST['action_take_attendance'])) {
     header("Location: index.php?page=attendance");
     exit();
 }
-?>
-
-<!-- --- SECTION 4: USER INTERFACE (BLACK & RED THEME) --- -->
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <title>Digital Attendance System</title>
-    <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
-    <style>
-        body {
-         font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; 
-         margin: 0; 
-         background-color: #121212; color: #e0e0e0; }
-        header { 
-         background: #000000; 
-         color: white; 
-         padding: 15px 20px; 
-         display: flex; 
-         justify-content: space-between; 
-         align-items: center; 
-         border-bottom: 2px solid #dc2626; 
-        } 
-
-        header h1 { 
-         margin: 0; 
-         font-size: 20px; 
-         color: #dc2626; 
-         text-transform: uppercase; 
-         letter-spacing: 1px; }
-
-        nav { 
-         background: #1a1a1a; 
-         padding: 10px 20px; 
-         border-bottom: 1px solid #2a2a2a; 
-        }
-
-        nav a {
-         color: #cccccc; 
-         text-decoration: none; 
-         padding: 8px 15px; 
-         border-radius: 4px; 
-         margin-right: 5px; 
-         font-weight: 500; 
-         display: inline-block; 
-         transition: 0.2s; 
-        }
-
-        nav a:hover, nav a.active {
-         background: #dc2626; 
-         color: white; 
-        }
-        
-        .container { 
-         padding: 25px; 
-         max-width: 1200px; 
-         margin: 0 auto; 
-        }
-        
-        .card {
-         background: #1e1e1e;
-         border-radius: 6px;
-         padding: 20px; 
-         margin-bottom: 20px; 
-         box-shadow: 0 4px 10px rgba(0,0,0,0.5); 
-         border: 1px solid #2d2d2d; 
-        }
-
-        .card h2, .card h3 { 
-         color: #dc2626;
-         margin-top: 0;
-        }
-        
-        .grid-stats {
-         display: grid;
-         grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-         gap: 20px;
-         margin-bottom: 20px;
-        }
-
-        .stat-card { 
-         background: #1e1e1e;
-         padding: 20px;
-         border-radius: 6px;
-         border-left: 5px solid #dc2626;
-         box-shadow: 0 4px 10px rgba(0,0,0,0.5);
-         border-top: 1px solid #2d2d2d;
-         border-right: 1px solid #2d2d2d; 
-         border-bottom: 1px solid #2d2d2d;
-        }
-
-        .stat-card h3 { 
-          margin: 0 0 10px 0;
-          font-size: 14px;
-          color: #a0a0a0;
-          text-transform: uppercase;
-        }
-
-        .stat-card p {
-         margin: 0;
-         font-size: 28px;
-         font-weight: bold;
-         color: #ffffff;
-        }
-
-        table { 
-         width: 100%;
-         border-collapse: collapse;
-         margin-top: 15px;
-         background: #1e1e1e;
-        }
-
-        table, th, td { 
-         border: 1px solid #333333;
-        }
-
-        th, td { 
-         padding: 12px;
-         text-align: left; 
-        }
-
-        th { 
-         background: #000000; 
-         color: #dc2626; 
-         font-weight: 600; 
-         text-transform: uppercase; 
-         font-size: 13px; 
-        }
-
-        tr:nth-child(even) {
-         background-color: #252525; 
-        }
-
-        .btn {
-         padding: 8px 14px;
-         background: #dc2626; 
-         color: white; 
-         border: none; 
-         border-radius: 4px; 
-         cursor: pointer; 
-         text-decoration: none; 
-         font-size: 14px; 
-         display: inline-block; 
-         font-weight: bold; 
-         transition: 0.2s;
-       }
-        .btn:hover { 
-         background: #b91c1c; }
-        .btn-danger { 
-         background: #7f1d1d; 
-        }
-
-        .btn-danger:hover { 
-         background: #991b1b;
-         
-        }
-
-        .btn-success { 
-         background: #166534;
-         }
-
-        .btn-success:hover { 
-         background: #15803d; 
-        }
-
-        .form-inline { 
-         display: flex; 
-         gap: 10px; 
-         flex-wrap: wrap; 
-         margin-top: 10px; 
-        }
-
-        .form-inline input, .form-inline select {
-           padding: 9px; 
-          border: 1px solid #333333; 
-          background: #2a2a2a; color: #ffffff;
-          border-radius: 4px; 
-            
-        }
-        .form-inline input:focus, .form-inline select:focus { 
-         border-color: #dc2626; 
-         outline: none;
-         }
-
-
-        .qr-img {
-         width: 80px; 
-         height: 80px; 
-         background: white;
-         padding: 3px; 
-         border-radius: 4px;
-         }
-        .alert-success { 
-         background: #14532d; 
-         color: #ffffff; 
-         padding: 12px; 
-         border-radius: 4px; 
-         margin-bottom: 15px; 
-         border: 1px solid #166534; }
-        
-        .alert-danger {
-          background: #7f1d1d; 
-          color: #ffffff;
-          padding: 12px;
-          border-radius: 4px;
-          margin-bottom: 15px; 
-          border: 1px solid #991b1b;
-         }
-    </style>
-</head>
-<body>
-
-    <header>
-        <h1>Org Digital Attendance System</h1>
-        <div>User: <strong><?= htmlspecialchars($_SESSION['username']) ?></strong> (<?= $_SESSION['role'] ?>) | <a href="index.php?action=logout" style="color:#ef4444; text-decoration:none; font-weight:bold;">Logout</a></div>
-    </header>
-
-    <nav>
-        <a href="index.php?page=dashboard" class="<?= $page === 'dashboard' ? 'active' : '' ?>">Dashboard</a>
-        <a href="index.php?page=members" class="<?= $page === 'members' ? 'active' : '' ?>">Information Management</a>
-        <a href="index.php?page=attendance" class="<?= $page === 'attendance' ? 'active' : '' ?>">Take Attendance (QR Scanner)</a>
-        <a href="index.php?page=reports" class="<?= $page === 'reports' ? 'active' : '' ?>">Reports</a>
-        <a href="index.php?page=users" class="<?= $page === 'users' ? 'active' : '' ?>">User Management</a>
-        <a href="index.php?page=logs" class="<?= $page === 'logs' ? 'active' : '' ?>">Activity Logs</a>
-    </nav>
-
-    <div class="container">
-
-    <!-- Notifications -->
-    <?php if (isset($_SESSION['msg'])): ?>
-        <div class="alert-success"><?= $_SESSION['msg']; unset($_SESSION['msg']); ?></div>
-    <?php endif; ?>
-    <?php if (isset($_SESSION['msg_err'])): ?>
-        <div class="alert-danger"><?= $_SESSION['msg_err']; unset($_SESSION['msg_err']); ?></div>
-    <?php endif; ?>
-
-    <!-- --- SECTION 5: MODULES --- -->
-
-    <?php if ($page === 'dashboard'): ?>
-        <!-- MODULE 1: DASHBOARD -->
-        <h2>Dashboard Overview</h2>
-        <?php
-            $total_members = $pdo->query("SELECT COUNT(*) FROM members")->fetchColumn();
-            $today_present = $pdo->query("SELECT COUNT(*) FROM attendance WHERE attendance_date = CURDATE() AND status = 'Present'")->fetchColumn();
-            $today_late    = $pdo->query("SELECT COUNT(*) FROM attendance WHERE attendance_date = CURDATE() AND status = 'Late'")->fetchColumn();
-            $total_users   = $pdo->query("SELECT COUNT(*) FROM users")->fetchColumn();
-        ?>
-        <div class="grid-stats">
-            <div class="stat-card"><h3>Total Members</h3><p><?= $total_members ?></p></div>
-            <div class="stat-card" style="border-left-color: #16a34a;"><h3>Present Today</h3><p><?= $today_present ?></p></div>
-            <div class="stat-card" style="border-left-color: #ca8a04;"><h3>Late Today</h3><p><?= $today_late ?></p></div>
-            <div class="stat-card" style="border-left-color: #dc2626;"><h3>System Users</h3><p><?= $total_users ?></p></div>
-        </div>
-
-
-    <?php elseif ($page === 'members'): ?>
-        <!-- MODULE 2: INFORMATION MANAGEMENT & AUTO QR GENERATOR -->
-        <h2>Information Management & Auto QR Generator</h2>
-
-        <div class="card">
-            <h3>Add New Member (Auto QR Generation)</h3>
-            <form method="POST" action="index.php?page=members" class="form-inline">
-                <input type="text" name="member_code" placeholder="Member/Student ID" required>
-                <input type="text" name="first_name" placeholder="First Name" required>
-                <input type="text" name="last_name" placeholder="Last Name" required>
-                <input type="text" name="department" placeholder="Department/Course" required>
-                <button type="submit" name="action_member_add" class="btn">Add Record</button>
-            </form>
-        </div>
-
-        <div class="card">
-            <h3>Members Directory</h3>
-            <table>
-                <tr>
-                    <th>QR Code</th>
-                    <th>ID Code</th>
-                    <th>Full Name</th>
-                    <th>Department</th>
-                    <th>Actions</th>
-                </tr>
-                <?php
-                $members = $pdo->query("SELECT * FROM members ORDER BY id DESC")->fetchAll();
-                foreach ($members as $m):
-                    $qr_api_url = "https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=" . urlencode($m['member_code']);
-                ?>
-                <tr>
-                    <td>
-                        <img src="<?= $qr_api_url ?>" alt="QR Code" class="qr-img"><br>
-                        <a href="<?= $qr_api_url ?>" target="_blank" style="font-size:12px; color:#ef4444;">Download/Print</a>
-                    </td>
-                    <td><strong><?= htmlspecialchars($m['member_code']) ?></strong></td>
-                    <td><?= htmlspecialchars($m['first_name'] . ' ' . $m['last_name']) ?></td>
-                    <td><?= htmlspecialchars($m['department']) ?></td>
-                    <td>
-                        <a href="index.php?page=members&action_member_delete=<?= $m['id'] ?>" class="btn btn-danger" onclick="return confirm('Sigurado ka bang gusto mong burahin ito?')">Delete</a>
-                    </td>
-                </tr>
-                <?php endforeach; ?>
-            </table>
-        </div>
-
-
-    <?php elseif ($page === 'attendance'): ?>
-        <!-- MODULE: QR SCANNER & MANUAL ATTENDANCE -->
-        <h2>Take Attendance</h2>
-
-        <div style="display: flex; gap: 20px; flex-wrap: wrap;">
-            <!-- Camera Scanner Card -->
-            <div class="card" style="flex: 1; min-width: 300px;">
-                <h3>Scan Student QR Code</h3>
-                <div id="reader" style="width: 100%; background: #000;"></div>
-            </div>
-
-            <!-- Manual Submission Form -->
-            <div class="card" style="flex: 1; min-width: 300px;">
-                <h3>Manual / Scanned Entry</h3>
-                <form id="attendance-form" method="POST" action="index.php?page=attendance">
-                    <p>
-                        <label>Student ID / Scanned Code:</label><br>
-                        <input type="text" id="member_code_input" name="member_code" placeholder="Scan or enter ID" required style="width:100%; padding:10px; margin-top:5px; background:#2a2a2a; color:#fff; border:1px solid #333; border-radius:4px; box-sizing:border-box;">
-                    </p>
-                    <p>
-                        <label>Status:</label><br>
-                        <select name="status" style="width:100%; padding:10px; margin-top:5px; background:#2a2a2a; color:#fff; border:1px solid #333; border-radius:4px;">
-                            <option value="Present">Present</option>
-                            <option value="Late">Late</option>
-                            <option value="Absent">Absent</option>
-                        </select>
-                    </p>
-                    <button type="submit" name="action_take_attendance" class="btn btn-success" style="width:100%; padding:12px; font-size:16px;">Submit Attendance</button>
-                </form>
-            </div>
-        </div>
-
-        <script>
-            function onScanSuccess(decodedText, decodedResult) {
-                document.getElementById('member_code_input').value = decodedText;
-                document.getElementById('attendance-form').submit();
-            }
-
-            let html5QrcodeScanner = new Html5QrcodeScanner(
-                "reader", { fps: 10, qrbox: {width: 250, height: 250} }, false);
-            html5QrcodeScanner.render(onScanSuccess);
-        </script>
-
-
-    <?php elseif ($page === 'reports'): ?>
-        <!-- MODULE 3: REPORTS -->
-        <h2>Attendance Reports</h2>
-        <?php $selected_date = $_GET['filter_date'] ?? date('Y-m-d'); ?>
-        <div class="card">
-            <form method="GET" action="index.php" class="form-inline">
-                <input type="hidden" name="page" value="reports">
-                <label>Filter Date: </label>
-                <input type="date" name="filter_date" value="<?= $selected_date ?>">
-                <button type="submit" class="btn">Apply Filter</button>
-            </form>
-        </div>
-
-        <div class="card">
-            <h3>Records for Date: <?= htmlspecialchars($selected_date) ?></h3>
-            <table>
-                <tr><th>Member Code</th><th>Name</th><th>Department</th><th>Status</th><th>Time In</th></tr>
-                <?php
-                $stmt = $pdo->prepare("
-                    SELECT a.*, m.member_code, m.first_name, m.last_name, m.department 
-                    FROM attendance a 
-                    JOIN members m ON a.member_id = m.id 
-                    WHERE a.attendance_date = ?
-                    ORDER BY a.time_in ASC
-                ");
-                $stmt->execute([$selected_date]);
-                $records = $stmt->fetchAll();
-
-                if (empty($records)) {
-                    echo "<tr><td colspan='5'>Walang records para sa petsang ito.</td></tr>";
-                } else {
-                    foreach ($records as $r):
-                ?>
-                <tr>
-                    <td><?= htmlspecialchars($r['member_code']) ?></td>
-                    <td><?= htmlspecialchars($r['first_name'] . ' ' . $r['last_name']) ?></td>
-                    <td><?= htmlspecialchars($r['department']) ?></td>
-                    <td><strong><?= htmlspecialchars($r['status']) ?></strong></td>
-                    <td><?= htmlspecialchars($r['time_in']) ?></td>
-                </tr>
-                <?php endforeach; } ?>
-            </table>
-        </div>
-
-
-    <?php elseif ($page === 'users'): ?>
-        <!-- MODULE 4: USER MANAGEMENT -->
-        <h2>User Management</h2>
-
-        <div class="card">
-            <h3>Create System User</h3>
-            <form method="POST" action="index.php?page=users" class="form-inline">
-                <input type="text" name="username" placeholder="Username" required>
-                <input type="password" name="password" placeholder="Password" required>
-                <input type="text" name="full_name" placeholder="Full Name" required>
-                <select name="role">
-                    <option value="Staff">Staff</option>
-                    <option value="Admin">Admin</option>
-                </select>
-                <button type="submit" name="action_user_add" class="btn">Create Account</button>
-            </form>
-        </div>
-
-        <div class="card">
-            <h3>Accounts List</h3>
-            <table>
-                <tr><th>Username</th><th>Full Name</th><th>Role</th><th>Created At</th><th>Action</th></tr>
-                <?php
-                $users = $pdo->query("SELECT * FROM users ORDER BY id DESC")->fetchAll();
-                foreach ($users as $u):
-                ?>
-                <tr>
-                    <td><?= htmlspecialchars($u['username']) ?></td>
-                    <td><?= htmlspecialchars($u['full_name']) ?></td>
-                    <td><?= htmlspecialchars($u['role']) ?></td>
-                    <td><?= $u['created_at'] ?></td>
-                    <td>
-                        <?php if ($u['id'] !== $_SESSION['user_id']): ?>
-                            <a href="index.php?page=users&action_user_delete=<?= $u['id'] ?>" class="btn btn-danger" onclick="return confirm('Burahin ang user?')">Delete</a>
-                        <?php else: ?>
-                            <em style="color:#a0a0a0;">Active Session</em>
-                        <?php endif; ?>
-                    </td>
-                </tr>
-                <?php endforeach; ?>
-            </table>
-        </div>
-
-
-    <?php elseif ($page === 'logs'): ?>
-        <!-- MODULE 5: AUDIT TRAIL / ACTIVITY LOGS -->
-        <h2>Activity Logs & Audit Trail</h2>
-        <div class="card">
-            <table>
-                <tr><th>Timestamp</th><th>User</th><th>Action</th><th>Details</th></tr>
-                <?php
-                $logs = $pdo->query("
-                    SELECT l.*, u.username 
-                    FROM activity_logs l 
-                    LEFT JOIN users u ON l.user_id = u.id 
-                    ORDER BY l.created_at DESC 
-                    LIMIT 50
-                ")->fetchAll();
-
-                foreach ($logs as $log):
-                ?>
-                <tr>
-                    <td><?= $log['created_at'] ?></td>
-                    <td><?= htmlspecialchars($log['username'] ?? 'System') ?></td>
-                    <td><strong style="color:#dc2626;"><?= htmlspecialchars($log['action']) ?></strong></td>
-                    <td><?= htmlspecialchars($log['details']) ?></td>
-                </tr>
-                <?php endforeach; ?>
-            </table>
-        </div>
-    <?php endif; ?>
-
-    </div>
-</body>
-</html>
+require __DIR__ . '/templates/application.php';

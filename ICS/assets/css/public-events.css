@@ -1,0 +1,206 @@
+:root { 
+    color-scheme: dark; 
+    font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; 
+    background: #121212; 
+    color: #ffffff; 
+}
+        * { box-sizing: border-box; }
+        body { 
+            min-height: 100vh; 
+            margin: 0; 
+            padding: 24px; 
+            background: radial-gradient(ellipse at top, #272020 0%, #121212 58%); 
+        }
+        .events-page { 
+            width: 100%; 
+            max-width: 1040px; 
+            margin: 0 auto; 
+        }
+        .events-header { 
+            display: flex; 
+            align-items: center; 
+            justify-content: space-between; 
+            gap: 16px; 
+            margin-bottom: 32px; 
+        }
+        .events-brand { 
+            display: flex; 
+            align-items: center; 
+            gap: 14px; 
+        }
+        .events-brand img { 
+            width: 56px; 
+            height: 64px; 
+            object-fit: contain; 
+        }
+        .events-brand p { 
+            margin: 0; color: #a3a3a3; 
+            font-size: 13px; 
+        }
+        .events-header a, .event-register-link { 
+            display: inline-block; 
+            padding: 10px 16px; 
+            border: 1px solid #dc2626; 
+            border-radius: 5px; 
+            background: #dc2626; 
+            color: #ffffff; 
+            text-decoration: none; 
+            font-weight: 700; 
+            transition: background 160ms ease; 
+        }
+        .events-header a:hover, .event-register-link:hover { 
+            background: #b91c1c; 
+        }
+        .events-heading { 
+            margin-bottom: 22px; 
+        }
+        .events-heading h1 { 
+            margin: 0 0 8px; color: #ffffff; font-size: clamp(28px, 5vw, 40px); 
+        }
+        .events-heading p { 
+            margin: 0; 
+            color: #a3a3a3; 
+            line-height: 1.5; 
+        }
+        .event-list { 
+            display: grid; 
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); 
+            gap: 18px; 
+        }
+        .event-card { 
+            display: flex; 
+            flex-direction: column; 
+            padding: 22px; 
+            border: 1px solid #3f3f46; 
+            border-left: 4px solid #dc2626; 
+            border-radius: 9px; background: rgba(30, 30, 30, 0.96); 
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24); 
+        }
+        .event-image { 
+            display: block; 
+            width: 100%; 
+            height: 190px; 
+            margin: 0 0 16px; 
+            border-radius: 6px; 
+            object-fit: cover; 
+            background: #fff1f2; 
+        }
+        .event-card h2 { 
+            margin: 0 0 12px; 
+            font-size: 21px; 
+            overflow-wrap: anywhere; 
+        }
+        .event-description { 
+            margin: 0 0 16px; 
+            color: #c4c4c4; 
+            line-height: 1.55; 
+            white-space: pre-wrap; 
+            overflow-wrap: anywhere; 
+        }
+        .event-details { 
+            display: grid; 
+            gap: 9px;
+            margin: 0 0 20px; 
+            color: #e5e5e5; 
+            font-size: 14px; 
+        }
+        .event-detail-label { 
+            color: #a3a3a3; 
+        }
+        .event-capacity { 
+            padding-top: 12px; 
+            border-top: 1px solid #3f3f46; 
+            color: #86efac; 
+            font-weight: 700; 
+        }
+        .event-register-link { 
+            align-self: flex-start; 
+            margin-top: auto; 
+        }
+        .events-message { 
+            padding: 18px; 
+            border: 1px solid #3f3f46; 
+            border-radius: 8px; 
+            background: #1e1e1e; 
+            color: #d4d4d4; 
+            line-height: 1.5; 
+        }
+        .events-message[hidden] { 
+            display: none; 
+        }
+        .events-message.error {
+            border-color: #991b1b;
+            color: #fecaca; 
+        }
+        .events-message button { 
+            margin-left: 8px; 
+            padding: 6px 12px;
+            border: 1px solid #dc2626; 
+            border-radius: 4px; 
+            background: #dc2626; 
+            color: #ffffff; 
+            font: inherit; 
+            cursor: pointer; 
+        }
+        @media (max-width: 520px) {
+            body { padding: 18px; }
+            .events-header { align-items: flex-start; }
+            .events-brand img { width: 44px; height: 52px; }
+            .events-header a { padding: 9px 11px; font-size: 13px; }
+            .event-card { padding: 18px; }
+        }
+        :root { 
+            color-scheme: light; 
+            background: #fff7f7; 
+            color: #1f2937; 
+        }
+        body { 
+            background: linear-gradient(135deg, #fff1f2, #ffffff 58%, #ffe4e6);
+            color: #1f2937; 
+        }
+        .events-brand p, .events-heading p { 
+            color: #6b7280; 
+        }
+        .events-heading h1 { 
+            color: #991b1b; 
+        }
+        .events-header a, .event-register-link, .events-message button { 
+            background: #b91c1c; border-color: #b91c1c; 
+            color: #ffffff; 
+        }
+        .events-header a:hover, .event-register-link:hover, .events-message button:hover { 
+            background: #991b1b; 
+        }
+        .event-card { 
+            background: #ffffff; 
+            border-color: #e5e7eb; 
+            border-left-color: #b91c1c; 
+            box-shadow: 0 8px 24px rgba(127, 29, 29, 0.08); 
+        }
+        .event-card h2 { 
+            color: #1f2937; 
+        }
+        .event-description, .event-details { 
+            color: #374151; 
+        }
+        .event-detail-label { 
+            color: #6b7280; 
+        }
+        .event-capacity { 
+            border-top-color: #fecaca; 
+            color: #166534; 
+        }
+        .events-message { 
+            background: #ffffff; 
+            border-color: #e5e7eb; 
+            color: #374151;
+        }
+        .events-message.error { 
+            background: #fef2f2; 
+            border-color: #fca5a5; 
+            color: #991b1b; 
+        }
+        :focus-visible { 
+            outline: 2px solid #b91c1c; 
+            outline-offset: 2px; 
+        }
