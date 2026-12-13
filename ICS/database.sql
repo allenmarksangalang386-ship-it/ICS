@@ -25,7 +25,12 @@ CREATE TABLE IF NOT EXISTS members (
     department VARCHAR(100) NOT NULL,
     year_level TINYINT UNSIGNED NULL,
     section CHAR(1) NULL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    -- OnePass native link (see onepass_integration_upgrade.sql):
+    onepass_sub VARCHAR(191) NULL UNIQUE,
+    onepass_member_number VARCHAR(50) NULL UNIQUE,
+    onepass_email VARCHAR(191) NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_members_onepass_email (onepass_email)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- ==========================================
@@ -97,8 +102,7 @@ INSERT INTO users (username, password, full_name, role)
 VALUES ('admin', '$2y$10$20AEI.Auu3osnL5oC0SAoO21Sj5nxZSc5i8h.1Wpe0EIwbnogr.OO', 'System Administrator', 'Super Admin')
 ON DUPLICATE KEY UPDATE id=id;
 
--- Sample Members (Manga-generate agad ng QR sa system)
-INSERT INTO members (member_code, first_name, last_name, department) VALUES
-('STU-2026-001', 'Juan', 'Dela Cruz', 'BS Information Technology'),
-('STU-2026-002', 'Maria', 'Clara', 'BS Computer Science')
-ON DUPLICATE KEY UPDATE id=id;
+-- No preseeded student members: students are OnePass-only. A member
+-- record is auto-created/synchronized from verified OnePass claims on
+-- first sign-in (or linked via the officer-triggered directory sync).
+-- Officer/admin accounts above remain local preseeded accounts.

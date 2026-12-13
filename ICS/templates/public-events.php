@@ -21,7 +21,7 @@
         <section aria-labelledby="events-title">
             <div class="events-heading">
                 <h1 id="events-title">Upcoming Events</h1>
-                <p>Tingnan ang mga event na bukas pa ang registration at mag-register gamit ang iyong Member/Student ID.</p>
+                <p>Tingnan ang mga event na bukas pa ang registration at mag-register gamit ang iyong OnePass account.</p>
             </div>
             <p id="events-status" class="events-message" role="status" aria-live="polite">Naglo-load ng events...</p>
             <div id="event-list" class="event-list"></div>

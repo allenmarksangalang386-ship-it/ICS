@@ -2,59 +2,71 @@
 declare(strict_types=1);
 
 date_default_timezone_set('Asia/Manila');
+require_once __DIR__ . '/store.php';
 require_once __DIR__ . '/dashboard-attendance-data.php';
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
 
-$requestHost = strtolower(explode(':', $_SERVER['HTTP_HOST'] ?? '')[0]);
-$configFile = __DIR__ . '/config.php';
-
-if (is_file($configFile)) {
-    $dbConfig = require $configFile;
-} elseif (in_array($requestHost, ['localhost', '127.0.0.1'], true)) {
-    $dbConfig = [
-        'host' => 'localhost',
-        'database' => 'org_attendance',
-        'username' => 'root',
-        'password' => '',
-    ];
-} else {
-    error_log('API database configuration is missing.');
-    http_response_code(500);
-    exit('{"error":"Application configuration is missing."}');
-}
-
-if (
-    !is_array($dbConfig)
-    || empty($dbConfig['host'])
-    || empty($dbConfig['database'])
-    || empty($dbConfig['username'])
-    || !array_key_exists('password', $dbConfig)
-) {
-    error_log('API database configuration is incomplete.');
-    http_response_code(500);
-    exit('{"error":"Application configuration is incomplete."}');
-}
+app_send_security_headers();
+session_start();
 
 try {
-    $pdo = new PDO(
-        "mysql:host={$dbConfig['host']};dbname={$dbConfig['database']};charset=utf8mb4",
-        $dbConfig['username'],
-        $dbConfig['password'],
-        [
-            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-            PDO::MYSQL_ATTR_INIT_COMMAND => "SET time_zone = '+08:00'"
-        ]
-    );
-} catch (PDOException $e) {
-    error_log('API database connection failed: ' . $e->getMessage());
+    fb_ping();
+} catch (RuntimeException $e) {
+    error_log('API Firebase connection failed: ' . $e->getMessage());
     http_response_code(500);
     exit('{"error":"Database connection failed."}');
 }
 
-session_start();
+require_once __DIR__ . '/onepass-client.php';
+$onepass_config = onepass_client_config();
+
+/**
+ * Resolve a submitted identifier to a local member_code. Students are
+ * OnePass-only: with $require_onepass, only a verified OnePass session
+ * (registrations) or a resolved OnePass QR payload (bare serial or verify
+ * URL, verified server-side) is accepted — a plain manually submitted
+ * Member/Student ID is rejected. Returns the local member_code, or
+ * responds with an API error.
+ */
+function api_resolve_member_code(array $onepass_config, string $submitted, ?string $posted_query, ?string $posted_sig, bool $prefer_verified_identity = false, bool $require_onepass = false): string
+{
+    // Only public registrations may inherit the browser session's verified
+    // OnePass identity. Officer check-ins must always use the scanned code.
+    if ($prefer_verified_identity) {
+        $verified_student_id = $_SESSION['onepass_student_id'] ?? null;
+        if (is_string($verified_student_id) && $verified_student_id !== '') {
+            return $verified_student_id;
+        }
+    }
+
+    $payload = onepass_parse_qr_payload($submitted);
+    if ($payload === null && $posted_query !== null && $posted_query !== '') {
+        $payload = onepass_normalize_qr_payload($posted_query, (string)$posted_sig);
+    }
+    if ($payload === null) {
+        if ($require_onepass) {
+            api_response(422, ['error' => 'OnePass sign-in or a OnePass QR is required.']);
+        }
+        if ($submitted === '' || mb_strlen($submitted, 'UTF-8') > 50) {
+            api_response(422, ['error' => 'A valid member_code is required.']);
+        }
+        return $submitted;
+    }
+
+    $resolved = onepass_resolve_gate_identity($onepass_config, $payload);
+    if ($resolved['outcome'] === 'resolved') {
+        return (string)$resolved['member_code'];
+    }
+    if ($resolved['outcome'] === 'invalid') {
+        api_response(403, ['error' => 'OnePass membership for this QR is not active.']);
+    }
+    if ($resolved['outcome'] === 'unmapped') {
+        api_response(422, ['error' => 'This OnePass QR is not linked to a local member yet. The student must sign in with OnePass first (or be synced by an officer).']);
+    }
+    api_response(422, ['error' => 'OnePass verification is unavailable right now. Retry shortly.']);
+}
 
 function api_response(int $status, array $payload): void
 {
@@ -91,16 +103,14 @@ function api_require_csrf(): void
     }
 }
 
-function api_require_login(PDO $pdo): void
+function api_require_login(): void
 {
     if (empty($_SESSION['user_id'])) {
         api_response(401, ['error' => 'Log in through the web application before using this endpoint.']);
     }
 
-    $stmt = $pdo->prepare('SELECT username, role FROM users WHERE id = ?');
-    $stmt->execute([$_SESSION['user_id']]);
-    $user = $stmt->fetch();
-    if (!$user) {
+    $user = store_find_user_by_id((string)$_SESSION['user_id']);
+    if ($user === null) {
         $_SESSION = [];
         session_destroy();
         api_response(401, ['error' => 'Your account is no longer available. Log in again.']);
@@ -110,33 +120,37 @@ function api_require_login(PDO $pdo): void
     $_SESSION['role'] = $user['role'];
     if (
         $user['role'] === 'Super Admin'
-        && (int)($_SESSION['super_admin_verified_user_id'] ?? 0) !== (int)$_SESSION['user_id']
+        && (string)($_SESSION['super_admin_verified_user_id'] ?? '') !== (string)$_SESSION['user_id']
     ) {
         unset($_SESSION['user_id'], $_SESSION['username'], $_SESSION['role']);
         api_response(401, ['error' => 'Complete the two-password Super Admin login before using this endpoint.']);
     }
 }
 
-function api_require_admin(PDO $pdo): void
+function api_require_admin(): void
 {
-    api_require_login($pdo);
+    api_require_login();
     if (!in_array($_SESSION['role'] ?? '', ['Committees', 'President', 'Vice President', 'Super Admin'], true)) {
         api_response(403, ['error' => 'Staff accounts are read-only.']);
     }
 }
 
-function api_log_activity(PDO $pdo, string $action, string $details): void
+function api_log_activity(string $action, string $details): void
 {
-    $stmt = $pdo->prepare('INSERT INTO activity_logs (user_id, action, details) VALUES (?, ?, ?)');
-    $stmt->execute([$_SESSION['user_id'] ?? null, $action, $details]);
+    store_log_activity(
+        is_string($_SESSION['user_id'] ?? null) ? $_SESSION['user_id'] : null,
+        $action,
+        $details
+    );
 }
 
-function api_event_id(string $value): int
+/** Validate a Firestore event document id from the route; returns it unchanged. */
+function api_event_id(string $value): string
 {
-    if (!ctype_digit($value) || (int)$value < 1) {
-        api_response(400, ['error' => 'Event ID must be a positive integer.']);
+    if (preg_match('/\A[A-Za-z0-9_-]+\z/', $value) !== 1) {
+        api_response(400, ['error' => 'Event ID is invalid.']);
     }
-    return (int)$value;
+    return $value;
 }
 
 $method = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
@@ -152,54 +166,78 @@ try {
     }
 
     if ($method === 'GET' && $segments === ['dashboard-attendance']) {
-        api_require_login($pdo);
-        $totalMembers = (int)$pdo->query('SELECT COUNT(*) FROM members')->fetchColumn();
+        api_require_login();
+        $totalMembers = count(store_list_members());
         api_response(200, [
-            'points' => get_dashboard_attendance_points($pdo, $totalMembers),
+            'points' => get_dashboard_attendance_points($totalMembers),
         ]);
     }
 
     if ($method === 'GET' && $segments === ['members']) {
-        api_require_login($pdo);
-        $stmt = $pdo->query("
-            SELECT id, member_code, first_name, last_name, department, year_level, section, created_at
-            FROM members
-            ORDER BY id DESC
-        ");
+        api_require_login();
         $members = array_map(static function (array $member): array {
-            $member['id'] = (int)$member['id'];
-            if ($member['year_level'] !== null) {
-                $member['year_level'] = (int)$member['year_level'];
-            }
-            return $member;
-        }, $stmt->fetchAll());
+            return [
+                'id' => (string)$member['id'],
+                'member_code' => $member['member_code'] ?? (string)$member['id'],
+                'first_name' => $member['first_name'] ?? '',
+                'last_name' => $member['last_name'] ?? '',
+                'department' => $member['department'] ?? '',
+                'year_level' => isset($member['year_level']) && $member['year_level'] !== null ? (int)$member['year_level'] : null,
+                'section' => $member['section'] ?? null,
+                'created_at' => $member['created_at'] ?? null,
+            ];
+        }, store_list_members());
         api_response(200, ['members' => $members]);
     }
 
     if ($method === 'GET' && $segments === ['events']) {
-        $stmt = $pdo->prepare("
-            SELECT e.id, e.title, e.description, e.image_path, e.event_date, e.event_time, e.location, e.slot_limit,
-                   (SELECT COUNT(*) FROM event_registrations er WHERE er.event_id = e.id AND er.approval_status IN ('Pending', 'Approved')) AS registration_count
-            FROM events e
-            WHERE e.registration_open = 1 AND e.event_date >= ?
-            ORDER BY e.event_date, e.event_time, e.id
-        ");
-        $stmt->execute([date('Y-m-d')]);
-        $events = array_values(array_filter($stmt->fetchAll(), static function (array $event): bool {
-            return (int)$event['registration_count'] < (int)$event['slot_limit'];
-        }));
-        $events = array_map(static function (array $event): array {
-            $event['id'] = (int)$event['id'];
-            $event['slot_limit'] = (int)$event['slot_limit'];
-            $event['registration_count'] = (int)$event['registration_count'];
-            $event['available_slots'] = max(0, $event['slot_limit'] - $event['registration_count']);
-            return $event;
-        }, $events);
+        // One parallel batch: events + grouped pending/approved counts.
+        $events_batch = fb_batch_query([
+            'events' => ['events', [], ['event_date', 'DESCENDING'], null],
+            'pending_regs' => ['event_registrations', [['approval_status', 'EQUAL', 'Pending']], null, null],
+            'approved_regs' => ['event_registrations', [['approval_status', 'EQUAL', 'Approved']], null, null],
+        ]);
+        $registration_counts = [];
+        foreach ($events_batch['pending_regs'] as $pending_row) {
+            $eid = (string)($pending_row['event_id'] ?? '');
+            $registration_counts[$eid] = ($registration_counts[$eid] ?? 0) + 1;
+        }
+        foreach ($events_batch['approved_regs'] as $approved_row) {
+            $eid = (string)($approved_row['event_id'] ?? '');
+            $registration_counts[$eid] = ($registration_counts[$eid] ?? 0) + 1;
+        }
+        $events = [];
+        foreach ($events_batch['events'] as $event) {
+            if (empty($event['registration_open']) || (string)$event['event_date'] < date('Y-m-d')) {
+                continue;
+            }
+            $registration_count = $registration_counts[(string)$event['id']] ?? 0;
+            if ($registration_count >= (int)$event['slot_limit']) {
+                continue;
+            }
+            $events[] = [
+                'id' => (string)$event['id'],
+                'title' => $event['title'] ?? '',
+                'description' => $event['description'] ?? null,
+                'image_path' => $event['image_path'] ?? null,
+                'event_date' => $event['event_date'] ?? '',
+                'event_time' => $event['event_time'] ?? null,
+                'location' => $event['location'] ?? '',
+                'slot_limit' => (int)$event['slot_limit'],
+                'registration_count' => $registration_count,
+                'available_slots' => max(0, (int)$event['slot_limit'] - $registration_count),
+            ];
+        }
+        usort($events, static function ($a, $b) {
+            return strcmp((string)$a['event_date'], (string)$b['event_date'])
+                ?: strcmp((string)($a['event_time'] ?? ''), (string)($b['event_time'] ?? ''))
+                ?: strcmp((string)$a['id'], (string)$b['id']);
+        });
         api_response(200, ['events' => $events]);
     }
 
     if ($method === 'POST' && $segments === ['events']) {
-        api_require_admin($pdo);
+        api_require_admin();
         api_require_csrf();
         $data = api_read_json();
 
@@ -215,6 +253,7 @@ try {
             $title === '' || mb_strlen($title, 'UTF-8') > 150
             || $location === '' || mb_strlen($location, 'UTF-8') > 150
             || !$date || $date->format('Y-m-d') !== $eventDate
+            || $eventDate < date('Y-m-d')
             || ($eventTime !== '' && !preg_match('/^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/', $eventTime))
             || $slotLimit === false || $slotLimit < 1
             || mb_strlen($description, 'UTF-8') > 65535
@@ -222,22 +261,17 @@ try {
             api_response(422, ['error' => 'Provide a title, valid event date, location, and positive slot limit.']);
         }
 
-        $stmt = $pdo->prepare("
-            INSERT INTO events (title, description, event_date, event_time, location, slot_limit, created_by)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        ");
-        $stmt->execute([
-            $title,
-            $description !== '' ? $description : null,
-            $eventDate,
-            $eventTime !== '' ? $eventTime : null,
-            $location,
-            $slotLimit,
-            $_SESSION['user_id'],
+        $created_event = store_create_event([
+            'title' => $title,
+            'description' => $description !== '' ? $description : null,
+            'event_date' => $eventDate,
+            'event_time' => $eventTime !== '' ? $eventTime : null,
+            'location' => $location,
+            'slot_limit' => $slotLimit,
+            'created_by' => $_SESSION['user_id'],
         ]);
-        $eventId = (int)$pdo->lastInsertId();
-        api_log_activity($pdo, 'Create Event (API)', "Created event: $title");
-        api_response(201, ['message' => 'Event created.', 'event_id' => $eventId]);
+        api_log_activity('Create Event (API)', "Created event: $title");
+        api_response(201, ['message' => 'Event created.', 'event_id' => (string)$created_event['id']]);
     }
 
     if (count($segments) === 3 && $segments[0] === 'events' && $segments[2] === 'registrations') {
@@ -249,58 +283,48 @@ try {
             }
             api_require_csrf();
             $data = api_read_json();
-            $memberCode = trim((string)($data['member_code'] ?? ''));
+            $memberCode = api_resolve_member_code(
+                $onepass_config,
+                trim((string)($data['member_code'] ?? '')),
+                isset($data['onepass_query']) && is_string($data['onepass_query']) ? trim($data['onepass_query']) : null,
+                isset($data['onepass_sig']) && is_string($data['onepass_sig']) ? trim($data['onepass_sig']) : null,
+                true,
+                true
+            );
 
-            if ($memberCode === '' || mb_strlen($memberCode, 'UTF-8') > 50) {
-                api_response(422, ['error' => 'A valid member_code is required.']);
-            }
-
-            $pdo->beginTransaction();
-            $eventStmt = $pdo->prepare('SELECT id, title, event_date, registration_open, slot_limit FROM events WHERE id = ? FOR UPDATE');
-            $eventStmt->execute([$eventId]);
-            $event = $eventStmt->fetch();
-            if (!$event || !(int)$event['registration_open'] || $event['event_date'] < date('Y-m-d')) {
-                $pdo->rollBack();
+            $event = store_find_event($eventId);
+            if ($event === null || empty($event['registration_open']) || (string)$event['event_date'] < date('Y-m-d')) {
                 api_response(404, ['error' => 'Event not found or registration is closed.']);
             }
 
-            $memberStmt = $pdo->prepare('SELECT id FROM members WHERE member_code = ?');
-            $memberStmt->execute([$memberCode]);
-            $member = $memberStmt->fetch();
-            if (!$member) {
-                $pdo->rollBack();
+            $member = store_find_member_by_code($memberCode);
+            if ($member === null) {
                 api_response(404, ['error' => 'Member ID was not found.']);
             }
 
-            $existingStmt = $pdo->prepare('SELECT id, approval_status FROM event_registrations WHERE event_id = ? AND member_id = ?');
-            $existingStmt->execute([$eventId, $member['id']]);
-            $existingRegistration = $existingStmt->fetch();
-            if ($existingRegistration && $existingRegistration['approval_status'] !== 'Rejected') {
-                $pdo->rollBack();
+            $existingRegistration = store_find_registration($eventId, $memberCode);
+            if ($existingRegistration !== null && ($existingRegistration['approval_status'] ?? '') !== 'Rejected') {
                 api_response(409, ['error' => 'Member is already registered for this event.']);
             }
 
-            $countStmt = $pdo->prepare("SELECT COUNT(*) FROM event_registrations WHERE event_id = ? AND approval_status IN ('Pending', 'Approved')");
-            $countStmt->execute([$eventId]);
-            if ((int)$countStmt->fetchColumn() >= (int)$event['slot_limit']) {
-                $pdo->rollBack();
+            if (store_count_registrations($eventId, ['Pending', 'Approved']) >= (int)$event['slot_limit']) {
                 api_response(409, ['error' => 'Event has no available slots.']);
             }
 
-            if ($existingRegistration) {
-                $insertStmt = $pdo->prepare("
-                    UPDATE event_registrations
-                    SET approval_status = 'Pending', registered_at = CURRENT_TIMESTAMP, checked_in_at = NULL
-                    WHERE id = ? AND approval_status = 'Rejected'
-                ");
-                $insertStmt->execute([$existingRegistration['id']]);
-                $registrationId = (int)$existingRegistration['id'];
+            if ($existingRegistration !== null) {
+                store_update_registration((string)$existingRegistration['id'], [
+                    'approval_status' => 'Pending',
+                    'registered_at' => store_now(),
+                    'checked_in_at' => null,
+                ]);
+                $registrationId = (string)$existingRegistration['id'];
             } else {
-                $insertStmt = $pdo->prepare('INSERT INTO event_registrations (event_id, member_id) VALUES (?, ?)');
-                $insertStmt->execute([$eventId, $member['id']]);
-                $registrationId = (int)$pdo->lastInsertId();
+                $createdRegistration = store_create_registration($eventId, $memberCode);
+                if ($createdRegistration === null) {
+                    api_response(409, ['error' => 'Member is already registered for this event.']);
+                }
+                $registrationId = (string)$createdRegistration['id'];
             }
-            $pdo->commit();
             api_response(201, [
                 'message' => 'Registration request submitted and pending officer approval.',
                 'registration_id' => $registrationId,
@@ -309,71 +333,81 @@ try {
         }
 
         if ($method === 'GET') {
-            api_require_login($pdo);
-            $eventCheck = $pdo->prepare('SELECT id FROM events WHERE id = ?');
-            $eventCheck->execute([$eventId]);
-            if (!$eventCheck->fetch()) {
+            api_require_login();
+            if (store_find_event($eventId) === null) {
                 api_response(404, ['error' => 'Event not found.']);
             }
 
-            $stmt = $pdo->prepare("
-                SELECT er.id AS registration_id, m.member_code, m.first_name, m.last_name, m.department,
-                       er.registered_at, er.approval_status, er.checked_in_at
-                FROM event_registrations er
-                JOIN members m ON m.id = er.member_id
-                WHERE er.event_id = ?
-                ORDER BY m.last_name, m.first_name
-            ");
-            $stmt->execute([$eventId]);
-            api_response(200, ['event_id' => $eventId, 'registrations' => $stmt->fetchAll()]);
+            $roster_batch = fb_batch_query([
+                'members' => ['members', [], ['created_at', 'DESCENDING'], null],
+                'registrations' => ['event_registrations', [['event_id', 'EQUAL', $eventId]], null, null],
+            ]);
+            $members_by_code = [];
+            foreach ($roster_batch['members'] as $known_member) {
+                $members_by_code[(string)$known_member['member_code']] = $known_member;
+            }
+            $registrations = [];
+            foreach ($roster_batch['registrations'] as $registration_row) {
+                $registration_member = $members_by_code[(string)($registration_row['member_id'] ?? '')] ?? null;
+                if ($registration_member === null) {
+                    continue;
+                }
+                $registrations[] = [
+                    'registration_id' => (string)$registration_row['id'],
+                    'member_code' => $registration_member['member_code'],
+                    'first_name' => $registration_member['first_name'] ?? '',
+                    'last_name' => $registration_member['last_name'] ?? '',
+                    'department' => $registration_member['department'] ?? '',
+                    'registered_at' => $registration_row['registered_at'] ?? null,
+                    'approval_status' => $registration_row['approval_status'] ?? '',
+                    'checked_in_at' => $registration_row['checked_in_at'] ?? null,
+                ];
+            }
+            usort($registrations, static function ($a, $b) {
+                return strcmp((string)$a['last_name'], (string)$b['last_name'])
+                    ?: strcmp((string)$a['first_name'], (string)$b['first_name']);
+            });
+            api_response(200, ['event_id' => $eventId, 'registrations' => $registrations]);
         }
     }
 
     if ($method === 'POST' && count($segments) === 3 && $segments[0] === 'events' && $segments[2] === 'check-ins') {
-        api_require_admin($pdo);
+        api_require_admin();
         api_require_csrf();
         $eventId = api_event_id($segments[1]);
         $data = api_read_json();
-        $memberCode = trim((string)($data['member_code'] ?? ''));
+        $memberCode = api_resolve_member_code(
+            $onepass_config,
+            trim((string)($data['member_code'] ?? '')),
+            isset($data['onepass_query']) && is_string($data['onepass_query']) ? trim($data['onepass_query']) : null,
+            isset($data['onepass_sig']) && is_string($data['onepass_sig']) ? trim($data['onepass_sig']) : null,
+            false,
+            true
+        );
 
-        if ($memberCode === '' || mb_strlen($memberCode, 'UTF-8') > 50) {
-            api_response(422, ['error' => 'A valid member_code is required.']);
-        }
-
-        $pdo->beginTransaction();
-        $stmt = $pdo->prepare("
-            SELECT er.id, er.checked_in_at, er.approval_status, m.first_name, m.last_name
-            FROM event_registrations er
-            JOIN members m ON m.id = er.member_id
-            WHERE er.event_id = ? AND m.member_code = ?
-            FOR UPDATE
-        ");
-        $stmt->execute([$eventId, $memberCode]);
-        $registration = $stmt->fetch();
-        if (!$registration) {
-            $pdo->rollBack();
+        $registration = store_find_registration($eventId, $memberCode);
+        if ($registration === null) {
             api_response(404, ['error' => 'Member is not registered for this event.']);
         }
-        if ($registration['checked_in_at'] !== null) {
-            $pdo->rollBack();
+        if (($registration['checked_in_at'] ?? null) !== null) {
             api_response(409, ['error' => 'Member is already checked in.']);
         }
-        if ($registration['approval_status'] !== 'Approved') {
-            $pdo->rollBack();
+        if (($registration['approval_status'] ?? '') !== 'Approved') {
             api_response(403, [
-                'error' => $registration['approval_status'] === 'Pending'
+                'error' => ($registration['approval_status'] ?? '') === 'Pending'
                     ? 'Registration is pending authorized officer approval.'
                     : 'Registration was rejected.',
             ]);
         }
 
-        $updateStmt = $pdo->prepare('UPDATE event_registrations SET checked_in_at = NOW() WHERE id = ? AND checked_in_at IS NULL');
-        $updateStmt->execute([$registration['id']]);
-        api_log_activity($pdo, 'Event Check-in (API)', "Checked in member $memberCode for event ID: $eventId");
-        $pdo->commit();
+        $member = store_find_member_by_code($memberCode);
+        store_update_registration((string)$registration['id'], [
+            'checked_in_at' => date('Y-m-d H:i:s'),
+        ]);
+        api_log_activity('Event Check-in (API)', "Checked in member $memberCode for event ID: $eventId");
         api_response(200, [
             'message' => 'Member checked in.',
-            'member' => trim($registration['first_name'] . ' ' . $registration['last_name']),
+            'member' => $member !== null ? trim(($member['first_name'] ?? '') . ' ' . ($member['last_name'] ?? '')) : $memberCode,
         ]);
     }
 
@@ -384,9 +418,6 @@ try {
 
     api_response(404, ['error' => 'API route not found.']);
 } catch (Throwable $e) {
-    if ($pdo->inTransaction()) {
-        $pdo->rollBack();
-    }
     error_log('API request failed: ' . $e->getMessage());
     api_response(500, ['error' => 'The API request could not be completed.']);
 }

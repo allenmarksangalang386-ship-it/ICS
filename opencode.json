@@ -1,0 +1,15 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "onepass": {
+        "type": "local",
+        "command": ["npx", "-y", "@icsnpc/onepass-mcp"],
+        "environment": {
+          "ONEPASS_PAT_TOKEN": "{env:ONEPASS_PAT_TOKEN}",
+          "ONEPASS_API_URL": "https://onepass-gdbe.onrender.com"
+        }
+      }
+    }
+  }
+}

@@ -24,6 +24,17 @@ misc.xml
 deploymentTargetDropDown.xml
 render.experimental.xml
 
+# ICS attendance app secrets (never commit live credentials)
+.env
+firebase-service-account.json
+ICS/event-management-*-firebase-adminsdk-*.json
+ICS/firebase-config.php
+ICS/config.php
+ICS/onepass-config.php
+ICS/uploads/
+# Local OnePass docs dump (pasted text, not source code)
+integartions
+
 # Keystore files
 *.jks
 *.keystore

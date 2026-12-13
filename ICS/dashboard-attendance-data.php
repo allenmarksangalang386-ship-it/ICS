@@ -1,36 +1,25 @@
 <?php
 declare(strict_types=1);
 
-function get_dashboard_attendance_points(PDO $pdo, int $totalMembers): array
+function get_dashboard_attendance_points(int $totalMembers, ?array $preloadedRecords = null): array
 {
     $chartEnd = new DateTimeImmutable('today', new DateTimeZone('Asia/Manila'));
     $chartStart = $chartEnd->modify('-7 days');
-    $stmt = $pdo->prepare("
-        SELECT attendance_date,
-               SUM(status = 'Present') AS present_count,
-               SUM(status = 'Late') AS late_count,
-               SUM(status = 'Absent') AS absent_count
-        FROM attendance
-        WHERE attendance_date BETWEEN ? AND ?
-        GROUP BY attendance_date
-    ");
-    $stmt->execute([
-        $chartStart->format('Y-m-d'),
-        $chartEnd->format('Y-m-d'),
-    ]);
 
     $records = [];
-    foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $record) {
-        $records[$record['attendance_date']] = $record;
+    $sourceRows = $preloadedRecords ?? store_list_attendance_between($chartStart->format('Y-m-d'), $chartEnd->format('Y-m-d'));
+    foreach ($sourceRows as $record) {
+        $dateKey = (string)($record['attendance_date'] ?? '');
+        $records[$dateKey][$record['status'] ?? ''] = ($records[$dateKey][$record['status'] ?? ''] ?? 0) + 1;
     }
 
     $points = [];
     for ($day = $chartStart; $day <= $chartEnd; $day = $day->modify('+1 day')) {
         $dateKey = $day->format('Y-m-d');
-        $record = $records[$dateKey] ?? [];
-        $presentCount = (int)($record['present_count'] ?? 0);
-        $lateCount = (int)($record['late_count'] ?? 0);
-        $absentCount = (int)($record['absent_count'] ?? 0);
+        $dayCounts = $records[$dateKey] ?? [];
+        $presentCount = (int)($dayCounts['Present'] ?? 0);
+        $lateCount = (int)($dayCounts['Late'] ?? 0);
+        $absentCount = (int)($dayCounts['Absent'] ?? 0);
 
         $points[] = [
             'date' => $dateKey,

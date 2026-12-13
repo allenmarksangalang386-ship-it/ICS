@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <title>Login - Digital Attendance System</title>
     <link rel="stylesheet" href="assets/css/login.css?v=20261203-members-bottom">
+    <link rel="stylesheet" href="assets/css/onepass-button.css?v=20261213-official-btn">
 </head>
 <body>
     <div class="login-card">
@@ -64,6 +65,9 @@
             <aside id="member-drawer" class="member-drawer" aria-labelledby="member-drawer-title" aria-hidden="true" inert>
                 <button type="button" class="member-drawer-close" aria-label="Close member options">×</button>
                 <h3 id="member-drawer-title">For Members</h3>
+                <?php if (!empty($onepass_configured)): ?>
+                    <p><?php $onepass_button_href = 'index.php?action=onepass_login&return=member'; include __DIR__ . '/onepass-button.php'; unset($onepass_button_href); ?></p>
+                <?php endif; ?>
                 <a class="member-option-link" href="index.php?action=register_member">
                     New to the org
                     <span>New member? Create your member profile.</span>
@@ -77,6 +81,9 @@
                     <span>Browse event details and remaining slots before registering.</span>
                 </a>
             </aside>
+        <?php endif; ?>
+        <?php if (!empty($onepass_trust_badge_url)): ?>
+            <p class="onepass-badge"><img src="<?= htmlspecialchars($onepass_trust_badge_url, ENT_QUOTES, 'UTF-8') ?>" alt="Verified by ICS OnePass" height="24" loading="lazy" style="margin-top:12px" onerror="this.parentElement.style.display='none'"></p>
         <?php endif; ?>
     </div>
     <div id="login-loading" class="login-loading" role="status" aria-live="polite" hidden>

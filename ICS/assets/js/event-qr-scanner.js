@@ -7,60 +7,45 @@
         return;
     }
 
-    let eligibleMemberCodes;
-    try {
-        eligibleMemberCodes = JSON.parse(reader.dataset.eligibleMemberCodes || '[]');
-        if (!Array.isArray(eligibleMemberCodes) || !eligibleMemberCodes.every(function (code) {
-            return typeof code === 'string';
-        })) {
-            throw new Error('Invalid eligible-member list.');
-        }
-    } catch (error) {
-        status.classList.add('error');
-        status.textContent = 'Unable to validate this event roster. Use manual check-in after verifying registration.';
-        console.error('Event QR validation data is invalid:', error);
-        return;
-    }
-
     if (typeof Html5QrcodeScanner !== 'function') {
         status.classList.add('error');
-        status.textContent = 'QR scanner is unavailable. Use manual check-in instead.';
+        status.textContent = 'QR scanner is unavailable. Scan a OnePass QR when the scanner is available.';
         console.error('Html5QrcodeScanner is unavailable.');
         return;
     }
 
-    const eligibleMemberCodeSet = new Set(eligibleMemberCodes);
     const submitButton = checkinForm.querySelector('[name="action_event_checkin"]');
     let checkinSubmitting = false;
-    if (eligibleMemberCodes.length === 0) {
-        status.textContent = 'No approved members are waiting for check-in.';
-    }
 
     function onEventScanSuccess(decodedText) {
         if (checkinSubmitting) {
             return;
         }
 
-        const memberCode = typeof decodedText === 'string' ? decodedText.trim() : '';
-        if (!memberCode || memberCode.length > 50 || !eligibleMemberCodeSet.has(memberCode)) {
+        // OnePass-QR-only gate: local QR codes are rejected instantly on
+        // the device; OnePass payloads go to the server, which verifies
+        // membership with OnePass and enforces the approved roster there.
+        const onepassPayload = window.OnePassQR ? window.OnePassQR.parse(decodedText) : null;
+        if (!onepassPayload) {
             status.classList.add('error');
-            status.textContent = 'Not eligible: the QR must belong to an approved member who has not checked in to this event.';
+            status.textContent = 'OnePass QR required. Local QR codes are no longer accepted — scan the student OnePass Digital ID QR.';
             return;
         }
 
-        memberCodeInput.value = memberCode;
         if (!checkinForm.reportValidity()) {
             return;
         }
         if (!submitButton) {
             status.classList.add('error');
-            status.textContent = 'Check-in form is unavailable. Use manual check-in instead.';
+            status.textContent = 'Check-in form is unavailable.';
             console.error('Event check-in submit button is missing.');
             return;
         }
 
+        window.OnePassQR.applyToForm(checkinForm, onepassPayload);
+        memberCodeInput.value = onepassPayload.query;
         status.classList.remove('error');
-        status.textContent = 'Member validated. Recording check-in…';
+        status.textContent = 'OnePass QR detected. Verifying with OnePass…';
         checkinSubmitting = true;
         checkinForm.requestSubmit(submitButton);
     }

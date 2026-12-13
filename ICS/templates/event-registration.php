@@ -4,7 +4,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Event Registration - Digital Attendance System</title>
-    <link rel="stylesheet" href="assets/css/event-registration.css?v=20261208-onepass-event-registration">
+    <link rel="stylesheet" href="assets/css/event-registration.css?v=20261213-official-btn">
+    <link rel="stylesheet" href="assets/css/onepass-button.css?v=20261213-official-btn">
 </head>
 <body>
     <div class="login-card">
@@ -21,14 +22,14 @@
             <?php if (empty($available_events)): ?>
                 <div class="alert">Walang available na event o ubos na ang slots.</div>
             <?php else: ?>
-                <form method="POST" action="index.php?action=register_event<?= $has_scoped_event ? '&amp;event_id=' . $public_event_id : '' ?>">
+                <form method="POST" action="index.php?action=register_event<?= $has_scoped_event ? '&amp;event_id=' . rawurlencode((string)$public_event_id) : '' ?>">
                     <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8') ?>">
                     <fieldset class="form-group event-registration-fieldset">
                         <legend><?= $has_scoped_event ? 'Event' : 'Pumili ng Event' ?></legend>
                         <div class="event-choice-list">
                             <?php foreach ($available_events as $event): ?>
                                 <label class="event-choice">
-                                    <input type="radio" name="event_id" value="<?= (int)$event['id'] ?>" <?= $selected_event_id === (int)$event['id'] ? 'checked' : '' ?> required>
+                                    <input type="radio" name="event_id" value="<?= htmlspecialchars((string)$event['id'], ENT_QUOTES, 'UTF-8') ?>" <?= (string)$selected_event_id === (string)$event['id'] ? 'checked' : '' ?> required>
                                     <?php if (!empty($event['image_path'])): ?>
                                         <img class="event-choice-image" src="<?= htmlspecialchars($event['image_path'], ENT_QUOTES, 'UTF-8') ?>" alt="" loading="lazy">
                                     <?php endif; ?>
@@ -46,21 +47,27 @@
                     <div class="form-group">
                         <label for="member_code">Member/Student ID</label>
                         <?php if ($onepass_configured && $onepass_student_id === ''): ?>
-                            <a class="onepass-sign-in" href="index.php?action=onepass_login<?= $has_scoped_event ? '&amp;event_id=' . (int)$public_event_id : '' ?>">Sign in with OnePass</a>
-                            <p class="onepass-help">Verify your student ID with OnePass and fill it in automatically. You may still enter your ID manually.</p>
+                            <?php $onepass_button_href = 'index.php?action=onepass_login' . ($has_scoped_event ? '&event_id=' . rawurlencode((string)$public_event_id) : ''); include __DIR__ . '/onepass-button.php'; unset($onepass_button_href); ?>
+                            <p class="onepass-help">Event registration requires OnePass sign-in. Your verified OnePass profile also syncs your member record automatically.</p>
                         <?php elseif (!$onepass_configured): ?>
-                            <p class="onepass-setup-note">OnePass sign-in is being configured. You can still enter your Member/Student ID.</p>
+                            <p class="onepass-setup-note">OnePass sign-in is being configured. Event registration requires OnePass — please try again later.</p>
                         <?php else: ?>
                             <div class="onepass-verified">
-                                <span>Verified with OnePass</span>
-                                <a href="index.php?action=onepass_clear">Use another account</a>
+                                <?php if (!empty($onepass_verified_photo_url)): ?>
+                                    <img class="onepass-avatar" src="<?= htmlspecialchars($onepass_verified_photo_url, ENT_QUOTES, 'UTF-8') ?>" alt="" loading="lazy" referrerpolicy="no-referrer">
+                                <?php endif; ?>
+                                <span>Verified with OnePass<?= !empty($onepass_verified_name) ? ' — ' . htmlspecialchars($onepass_verified_name, ENT_QUOTES, 'UTF-8') : '' ?><?= !empty($onepass_verified_member_number) ? ' · ' . htmlspecialchars($onepass_verified_member_number, ENT_QUOTES, 'UTF-8') : '' ?></span>
+                                <a href="index.php?action=onepass_clear&amp;return=event&amp;add_account=1<?= $has_scoped_event ? '&amp;event_id=' . rawurlencode((string)$public_event_id) : '' ?>">Use another account</a>
                             </div>
                         <?php endif; ?>
-                        <input id="member_code" type="text" name="member_code" maxlength="50" value="<?= htmlspecialchars($event_member_code, ENT_QUOTES, 'UTF-8') ?>" <?= $onepass_student_id !== '' ? 'readonly' : '' ?> required>
+                        <input id="member_code" type="text" name="member_code" maxlength="50" value="<?= htmlspecialchars($event_member_code, ENT_QUOTES, 'UTF-8') ?>" <?= $onepass_student_id !== '' ? 'readonly required' : 'disabled' ?>>
                     </div>
-                    <button type="submit" name="register_event_btn" class="btn-submit">Sign up for an event</button>
+                    <button type="submit" name="register_event_btn" class="btn-submit" <?= $onepass_student_id === '' ? 'disabled' : '' ?>>Sign up for an event</button>
                 </form>
             <?php endif; ?>
+        <?php endif; ?>
+        <?php if (!empty($onepass_trust_badge_url)): ?>
+            <p class="onepass-badge"><img src="<?= htmlspecialchars($onepass_trust_badge_url, ENT_QUOTES, 'UTF-8') ?>" alt="Verified by ICS OnePass" height="24" loading="lazy" onerror="this.parentElement.style.display='none'"></p>
         <?php endif; ?>
         <p class="back-login"><a class="back-login-btn" href="index.php">Back to Login</a></p>
     </div>

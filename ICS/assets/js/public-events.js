@@ -16,8 +16,8 @@ const eventList = document.getElementById('event-list');
         }
 
         function renderEvent(event) {
-            const id = Number(event.id);
-            if (!Number.isSafeInteger(id) || id < 1) {
+            const id = String(event.id ?? '');
+            if (!/^[A-Za-z0-9_-]+$/.test(id)) {
                 throw new Error('May event na may invalid na ID.');
             }
 

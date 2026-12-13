@@ -191,20 +191,7 @@ body {
           border-color: #b91c1c; 
           outline: 2px solid rgba(185, 28, 28, 0.16); 
         }
-        .onepass-sign-in {
-          display: inline-block;
-          margin: 0 0 4px;
-          padding: 9px 14px;
-          border: 1px solid #7f1d1d;
-          border-radius: 5px;
-          background: #991b1b;
-          color: #ffffff;
-          font-weight: 700;
-          text-decoration: none;
-        }
-        .onepass-sign-in:hover {
-          background: #7f1d1d;
-        }
+        /* Sign-in button: official .onepass-btn from assets/css/onepass-button.css */
         .onepass-help, .onepass-setup-note {
           margin: 0 0 10px;
           color: #6b7280;
@@ -225,6 +212,15 @@ body {
           color: #991b1b;
           font-weight: 600;
         }
+        .onepass-avatar {
+          width: 28px;
+          height: 28px;
+          border-radius: 50%;
+          object-fit: cover;
+          flex: none;
+        }
+        .onepass-badge { text-align: center; margin: 14px 0 0; }
+        .onepass-badge img { height: 24px; }
         .event-choice { 
           background: #ffffff; 
           border-color: #e5e7eb; 
